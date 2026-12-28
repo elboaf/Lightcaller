@@ -1141,9 +1141,10 @@ local function BuildUIFrame()
     end
     local sy = -134
     for _, seal in ipairs(SEAL_NAMES) do
-        local cb = MakeCheckbox(f, seal, 14, sy,
-            function() return settings.SEAL_ENABLED == seal end,
-            function(v) if v then SetSeal(seal) end end)
+        local sName = seal   -- closure capture (Lua 5.0 for-loop var is shared)
+        local cb = MakeCheckbox(f, sName, 14, sy,
+            function() return settings.SEAL_ENABLED == sName end,
+            function(v) if v then SetSeal(sName) end end)
         table.insert(sealCbs, { cb = cb, name = seal })
         sy = sy - 22
     end
