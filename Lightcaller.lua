@@ -26,7 +26,7 @@ LightcallerDB = LightcallerDB or {
     ENABLE_FLASH       = true,      -- Flash of Light (low-mana instant heal)
     ENABLE_HOLY_LIGHT  = true,
     SEAL_ENABLED       = "Seal of Wisdom",  -- nil/"" = none (also disables Judgement)
-    BLESSING_SELF      = "Kings",      -- nil/"" = none; "Kings"|"Wisdom"|"Sanctuary"
+    BLESSING_SELF      = "",           -- nil/"" = none; "Kings"|"Wisdom"|"Sanctuary" (only learned blessings are offered; see RefreshBlessingOptions)
     BLESSING_PARTY1    = "Wisdom",     -- nil/"" = off; "Wisdom" cast on party1
     FOLLOW_ENABLED     = true,
     FOLLOW_TARGET_UNIT = "party1",
@@ -913,6 +913,15 @@ local function DoBuffs()
         CastKnownSpell(selfSpell)
         Debug(string.format("%s on player", selfSpell))
         return true
+    elseif settings.BLESSING_SELF and settings.BLESSING_SELF ~= "" then
+        -- Selected but not cast: say why (visible without /lcdebug).
+        if not selfSpell then
+            Debug("Self blessing: unknown selection '" .. settings.BLESSING_SELF .. "'")
+        elseif not SpellKnown(selfSpell) then
+            Debug("Self blessing: " .. selfSpell .. " not in spellbook")
+        elseif HasBlessing("player", selfSpell) then
+            Debug("Self blessing: already present on player")
+        end
     end
     -- Party1 blessing (checkbox; dual-box starting point)
     local p1Spell = BlessSpell(settings.BLESSING_PARTY1)
@@ -1151,7 +1160,9 @@ local function BuildUIFrame()
     blessLabel:SetText("Blessing (/lcutil)")
     blessLabel:SetTextColor(1.0, 0.82, 0.0)
 
-    -- Row 1: self blessing (radio; None disables)
+    -- Row 1: self blessing (radio; None disables). Only blessings the
+    -- paladin has actually learned are listed -- an unlearned option could
+    -- never cast and read as "selecting does nothing".
     local selfLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     selfLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, sy - 42)
     selfLabel:SetText("Self:")
@@ -1167,11 +1178,18 @@ local function BuildUIFrame()
         end
     end
     local by = sy - 58
+    local selfBlessCount = 0
     for _, bn in ipairs(blessNames) do
-        local cb = MakeCheckbox(f, bn, 14, by,
-            function() return settings.BLESSING_SELF == bn end,
-            function(v) if v then SetSelfBless(bn) end end)
-        table.insert(selfCbs, { cb = cb, name = bn })
+        local bName = bn   -- closure capture (Lua 5.0 for-loop var is shared)
+        if SpellKnown(BlessSpell(bName)) then
+            local cb = MakeCheckbox(f, bName, 14, by,
+                function() return settings.BLESSING_SELF == bName end,
+                function(v) if v then SetSelfBless(bName) end end)
+            table.insert(selfCbs, { cb = cb, name = bName })
+            selfBlessCount = selfBlessCount + 1
+        else
+            Debug("UI: self blessing option hidden (not learned): " .. bName)
+        end
         by = by - 22
     end
     local noneSelfCb = MakeCheckbox(f, "None", 14, by,
@@ -1205,6 +1223,7 @@ local function BuildUIFrame()
     uiFrame = f
     uiFrame.sealCbs = sealCbs
     uiFrame.selfCbs = selfCbs
+    uiFrame.selfBlessCount = selfBlessCount
     uiFrame.party1Cb = party1Cb
     return f
 end
@@ -1234,7 +1253,7 @@ local function PrintUsage()
     Print("  /lcutil     - Buffs + seal + judgement + follow party1")
     Print("  /lcui       - Toggle settings window")
     Print("  /lcseal     - Cycle seal choice (none -> Crusader -> Righteousness -> Wisdom -> Light -> Justice)")
-    Print("  /lcbless    - Cycle self blessing (none -> Kings -> Wisdom -> Sanctuary)")
+    Print("  /lcbless    - Cycle self blessing (learned blessings only: none -> Kings -> Wisdom -> Sanctuary)")
     Print("  /lcpbless   - Toggle party1 Wisdom blessing")
     Print("  /lcdebug    - Toggle debug output")
     Print("  /lcstatus   - Show healing power and known ranks")
@@ -1282,23 +1301,26 @@ SlashCmdList["LCSEAL"] = function()
     end
 end
 
-local BLESSING_CYCLE = { "", "Kings", "Wisdom", "Sanctuary" }
-
 SLASH_LCBLESS1 = "/lcbless"
 SlashCmdList["LCBLESS"] = function()
+    -- Cycle only through blessings the paladin has learned (plus "none").
+    local order = { "" }
+    for _, b in ipairs(BLESSING_NAMES) do
+        if SpellKnown(b.spell) then table.insert(order, b.key) end
+    end
     local cur = settings.BLESSING_SELF or ""
     local nextIdx = 1
-    for i, name in ipairs(BLESSING_CYCLE) do
+    for i, name in ipairs(order) do
         if name == cur then nextIdx = i + 1; break end
     end
-    if nextIdx > table.getn(BLESSING_CYCLE) then nextIdx = 1 end
-    settings.BLESSING_SELF      = BLESSING_CYCLE[nextIdx]
-    LightcallerDB.BLESSING_SELF = BLESSING_CYCLE[nextIdx]
+    if nextIdx > table.getn(order) then nextIdx = 1 end
+    settings.BLESSING_SELF      = order[nextIdx]
+    LightcallerDB.BLESSING_SELF = order[nextIdx]
     RefreshUI()
-    if BLESSING_CYCLE[nextIdx] == "" then
+    if order[nextIdx] == "" then
         Print("Self blessing: none")
     else
-        Print("Self blessing: " .. BLESSING_CYCLE[nextIdx])
+        Print("Self blessing: " .. order[nextIdx])
     end
 end
 
@@ -1388,12 +1410,14 @@ SlashCmdList["LCSTATUS"] = function()
               name, hpct, p, IsTankLike(uid) and "yes" or "no"))
     end)
 
-    -- Sanity check: blessing keys must resolve to real spell names.
+    -- Sanity check: blessing keys must resolve to real spell names, and
+    -- report which are learned (the UI only offers learned ones).
     local blessParts = {}
     for _, b in ipairs(BLESSING_NAMES) do
-        table.insert(blessParts, b.key .. "=" .. (BlessSpell(b.key) and "ok" or "BROKEN"))
+        table.insert(blessParts, b.key .. "=" .. (SpellKnown(b.spell) and "known" or "not-learned"))
     end
-    Print("  Blessing lookup: " .. table.concat(blessParts, " "))
+    Print("  Blessings: " .. table.concat(blessParts, "  "))
+    Print("  Self blessing selection: '" .. (settings.BLESSING_SELF or "") .. "'")
 end
 
 SLASH_LC1 = "/lc"

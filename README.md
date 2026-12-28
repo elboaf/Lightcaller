@@ -139,3 +139,11 @@ octowow re-ranks them, `BUFF_IDS` needs updating (check `/lcstatus`).
   press gate always stopped there — seal worked (cast once before the buff
   existed) but DoBuffs was never reached. `DoFollow` now returns nil; the
   press falls through to seal → Judgement → blessings. KNOWN_ISSUES #6.
+- **Fix: self-blessing list showed unlearned blessings (Kings default).**
+  The self-blessing radio was a static Kings/Wisdom/Sanctuary list with
+  Kings as the saved default — a paladin who hasn't learned Kings could
+  never cast it, and selecting it did nothing. Now: default is none; the UI
+  and `/lcbless` only offer blessings actually in the spellbook; a selected
+  but unlearned blessing is sanitized to none on load; `/lcdebug` explains
+  why a selected self blessing didn't fire; `/lcstatus` reports which
+  blessings are learned. KNOWN_ISSUES #7.

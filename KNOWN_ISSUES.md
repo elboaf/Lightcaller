@@ -129,3 +129,28 @@ Replaced per user request with an explicit two-row selection for dual boxing:
 Commands `/lcbless` (cycle self) and `/lcpbless` (toggle party1). Settings
 persist as `BLESSING_SELF` / `BLESSING_PARTY1`. Expansion to pally-power
 integration is planned separately.
+## 7. Self blessing never casts; Kings listed though not learned (FIXED)
+
+**Symptom:** Party1 blessing works, but the self blessing never casts.
+Kings appears in the `/lcui` list even though the paladin has not learned
+it; Kings was the default selection.
+
+**Root cause:** The self-blessing radio was a static Kings/Wisdom/Sanctuary
+list and `BLESSING_SELF` defaulted to "Kings". `DoBuffs` checks
+`SpellKnown(selfSpell)` before casting, so with Kings unlearned the check
+fails silently and nothing is cast — selecting Kings looked like a dead
+checkbox. (Party1 worked because Wisdom IS learned.)
+
+**Fix:**
+- `BLESSING_SELF` default changed to "" (none).
+- The `/lcui` self-blessing list and `/lcbless` cycle now only offer
+  blessings actually present in the spellbook (spellbook scan is the
+  authority, per the Pally Power model).
+- A saved selection that is not learned is ignored at cast time and
+  reported via `/lcdebug` ("Self blessing: ... not in spellbook").
+- `/lcstatus` now prints `Blessings: Kings=not-learned Wisdom=known ...`
+  and the current self-blessing selection.
+
+**Why Kings was on the list at all:** it was a hardcoded vanilla option
+list from the initial blessing-selection feature, not derived from the
+character's spellbook. It is now derived.
