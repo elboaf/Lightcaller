@@ -39,6 +39,28 @@ If seals still don't cast after issue #1's fix, run `/lcstatus` and check:
 the probe method line, `Seal: ...` selection, and `Active seal buff:` after
 manually casting one.
 
+**Follow-up (2026-12, after first fix):** seals STILL didn't cast and
+`/lcutil` threw `attempt to call global 'BlessSpell' (a nil value)` at line
+731. Two stacked causes: (a) the saved DB contained `SEAL_ENABLED = ""` —
+written by the old broken checkbox handler — so the seal was silently off
+even with the UI fixed; (b) `BlessSpell` was defined below `DoBuffs` and
+resolved as a nil global, killing the util pass before seal/buff steps.
+Fix: lookup moved above `DoBuffs`; user re-picks the seal in `/lcui`.
+
+## 4. BlessSpell nil-global error (FIXED — b0376b5 regression)
+
+**Symptom:** `/lcutil` errored `Lightcaller.lua:731: attempt to call global
+'BlessSpell' (a nil value)`; seals and blessings never fired.
+
+**Root cause:** `BlessSpell`/`BLESSING_NAMES` were defined in the
+slash-command section, below `DoBuffs`' definition. Lua 5.0 binds the call
+site to a GLOBAL (nil) because no local was in scope at compile time.
+
+**Fix:** definition moved above `DoBuffs`. `/lcstatus` now prints a
+`Blessing lookup: Kings=ok ...` sanity line. House rule reaffirmed: shared
+helpers must precede their first runtime caller; lupa parse checks cannot
+catch forward references.
+
 ## 3. Blessing selection (NEW FEATURE)
 
 Old behavior auto-cast Kings on self and Wisdom on every member missing it.

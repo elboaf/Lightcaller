@@ -726,6 +726,22 @@ local function DoJudgement()
     return true
 end
 
+-- Blessing spell name lookup. Defined here (NOT in the slash-command
+-- section below) because DoBuffs calls it at runtime; a later definition
+-- resolves as a nil global on this client.
+local BLESSING_NAMES = {
+    { key = "Kings",     spell = "Blessing of Kings" },
+    { key = "Wisdom",    spell = "Blessing of Wisdom" },
+    { key = "Sanctuary", spell = "Blessing of Sanctuary" },
+}
+
+local function BlessSpell(key)
+    for _, b in ipairs(BLESSING_NAMES) do
+        if b.key == key then return b.spell end
+    end
+    return nil
+end
+
 local function DoBuffs()
     -- Self blessing (radio selection)
     local selfSpell = BlessSpell(settings.BLESSING_SELF)
@@ -1092,35 +1108,23 @@ SlashCmdList["LCSEAL"] = function()
     end
 end
 
-local BLESSING_NAMES = {
-    { key = "Kings",     spell = "Blessing of Kings" },
-    { key = "Wisdom",    spell = "Blessing of Wisdom" },
-    { key = "Sanctuary", spell = "Blessing of Sanctuary" },
-}
-
-local function BlessSpell(key)
-    for _, b in ipairs(BLESSING_NAMES) do
-        if b.key == key then return b.spell end
-    end
-    return nil
-end
+local BLESSING_CYCLE = { "", "Kings", "Wisdom", "Sanctuary" }
 
 SLASH_LCBLESS1 = "/lcbless"
 SlashCmdList["LCBLESS"] = function()
-    local order = { "", "Kings", "Wisdom", "Sanctuary" }
     local cur = settings.BLESSING_SELF or ""
     local nextIdx = 1
-    for i, name in ipairs(order) do
+    for i, name in ipairs(BLESSING_CYCLE) do
         if name == cur then nextIdx = i + 1; break end
     end
-    if nextIdx > table.getn(order) then nextIdx = 1 end
-    settings.BLESSING_SELF      = order[nextIdx]
-    LightcallerDB.BLESSING_SELF = order[nextIdx]
+    if nextIdx > table.getn(BLESSING_CYCLE) then nextIdx = 1 end
+    settings.BLESSING_SELF      = BLESSING_CYCLE[nextIdx]
+    LightcallerDB.BLESSING_SELF = BLESSING_CYCLE[nextIdx]
     RefreshUI()
-    if order[nextIdx] == "" then
+    if BLESSING_CYCLE[nextIdx] == "" then
         Print("Self blessing: none")
     else
-        Print("Self blessing: " .. order[nextIdx])
+        Print("Self blessing: " .. BLESSING_CYCLE[nextIdx])
     end
 end
 
@@ -1188,6 +1192,13 @@ SlashCmdList["LCSTATUS"] = function()
         Print(string.format("  %s: %d%% hp  pressure=%.2f  tank=%s",
               name, hpct, p, IsTankLike(uid) and "yes" or "no"))
     end)
+
+    -- Sanity check: blessing keys must resolve to real spell names.
+    local blessParts = {}
+    for _, b in ipairs(BLESSING_NAMES) do
+        table.insert(blessParts, b.key .. "=" .. (BlessSpell(b.key) and "ok" or "BROKEN"))
+    end
+    Print("  Blessing lookup: " .. table.concat(blessParts, " "))
 end
 
 SLASH_LC1 = "/lc"

@@ -102,3 +102,12 @@ octowow re-ranks them, `BUFF_IDS` needs updating (check `/lcstatus`).
   old "Kings on self + Wisdom on everyone missing it" pass. Commands:
   `/lcbless` cycles self, `/lcpbless` toggles party1. Saved as
   `BLESSING_SELF` / `BLESSING_PARTY1` in `LightcallerDB`.
+- **Fix: BlessSpell nil-global error (b0376b5 regression).** The blessing
+  lookup was defined after `DoBuffs` in the file; Lua 5.0 resolved the call
+  as a nil global (`attempt to call global 'BlessSpell'`, line 731) and
+  `/lcutil` died before reaching seal/buff steps. Moved the definition above
+  `DoBuffs`. LESSON: in this codebase every shared helper must be defined
+  before its first *runtime* caller — parse checks can't catch this.
+- **SavedVariables note:** the old checkbox bug wrote `SEAL_ENABLED = ""`
+  into `LightcallerDB` (seal silently off). After updating, re-pick the seal
+  in `/lcui` or run `/lcseal`.
