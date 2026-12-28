@@ -835,7 +835,14 @@ local function DoFollow()
     -- on Turtle WoW). Tidecaller/Mooncaller call it the same way.
     FollowUnit(fu)
     Debug("Following " .. fu)
-    return true
+    -- NOTE: returns nil, NOT true. DoFollow used to return true, which made
+    -- UtilPass's first-action-per-press gate fire every single press while
+    -- party1 existed -- DoSeal/DoJudgement/DoBuffs were never reached once
+    -- the seal was already active (symptom: "seal works, blessings never").
+    -- Sibling addons (Tidecaller/Mooncaller) call FollowUnit unconditionally;
+    -- the follow intent is satisfied by the call, so it must not consume the
+    -- press.
+    return nil
 end
 
 local function DoSeal()
@@ -917,6 +924,15 @@ local function DoBuffs()
         TargetLastTarget()
         Debug(p1Spell .. " on party1 (" .. (UnitName("party1") or "?") .. ")")
         return true
+    elseif settings.BLESSING_PARTY1 and settings.BLESSING_PARTY1 ~= "" then
+        -- Selected but not cast: say why (visible without /lcdebug).
+        if not UnitExists("party1") then
+            Debug("Party1 blessing: party1 does not exist")
+        elseif not SpellKnown(p1Spell) then
+            Debug("Party1 blessing: " .. p1Spell .. " not in spellbook")
+        elseif HasBlessing("party1", p1Spell) then
+            Debug("Party1 blessing: already present on party1")
+        end
     end
     return false
 end
