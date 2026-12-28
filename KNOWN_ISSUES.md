@@ -154,3 +154,28 @@ checkbox. (Party1 worked because Wisdom IS learned.)
 **Why Kings was on the list at all:** it was a hardcoded vanilla option
 list from the initial blessing-selection feature, not derived from the
 character's spellbook. It is now derived.
+
+## 8. Seal checkboxes in /lcui never check; selecting one clears SEAL_ENABLED (FIXED)
+
+**Symptom:** In `/lcui`, clicking any seal checkbox leaves it unchecked.
+Only the "None" checkbox appears to work. Default setting (Wisdom) is
+shown correctly on open, but any click destroys the selection.
+
+**Root cause:** Lua 5.0 shared-loop-variable trap (same one documented in
+the blessing loop). The seal checkbox loop created getter/setter closures
+capturing the shared `seal` for-loop variable. After the loop ends the
+variable is nil, so every seal closure compared `SEAL_ENABLED == nil`
+(never true for a real seal name) and called `SetSeal(nil)` — the saved
+setting was overwritten with nil on every click. `RefreshUI` then matched
+`entry.name == ""` for all boxes; "None" was the only box whose getter
+doesn't use the loop variable (`not SEAL_ENABLED`), so it was the only one
+that could ever appear checked. Side effect beyond the UI: with
+`SEAL_ENABLED` nil, seal casting via /lcutil silently stopped too.
+
+**Fix:** capture the loop variable in a local (`local sName = seal`)
+before building the closures — commit c08eaa5, same pattern the blessing
+loop already used.
+
+**Verification:** in game — clicking each seal checkbox checks it and
+unchecks the others; `/lcstatus` shows the selected seal; `/lcutil` casts
+the selected seal.

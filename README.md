@@ -147,3 +147,9 @@ octowow re-ranks them, `BUFF_IDS` needs updating (check `/lcstatus`).
   but unlearned blessing is sanitized to none on load; `/lcdebug` explains
   why a selected self blessing didn't fire; `/lcstatus` reports which
   blessings are learned. KNOWN_ISSUES #7.
+- **Fix: seal checkboxes never checked (c08eaa5).** The seal checkbox
+  closures captured the shared Lua 5.0 for-loop variable, so every seal
+  getter compared against nil and every click wrote nil into
+  `SEAL_ENABLED` — only "None" ever appeared checked, and seal casting
+  silently stopped. Loop var is now captured in a local, matching the
+  blessing loop. KNOWN_ISSUES #8.
