@@ -111,3 +111,26 @@ octowow re-ranks them, `BUFF_IDS` needs updating (check `/lcstatus`).
 - **SavedVariables note:** the old checkbox bug wrote `SEAL_ENABLED = ""`
   into `LightcallerDB` (seal silently off). After updating, re-pick the seal
   in `/lcui` or run `/lcseal`.
+- **Rework: Pally Power detection model (after seal/blessings STILL failed).**
+  Studied the TurtleWoW PallyPower source (ShikawaLePaladin/PallyPowerTW +
+  Azgaardian/PallyPower-Turtle). Pally Power never probes spell names and
+  never matches spell IDs: it scans the spellbook with
+  `GetSpellName(i, BOOKTYPE_SPELL)`, tracks the highest learned rank's book
+  SLOT, casts with `CastSpell(slot, BOOKTYPE_SPELL)`, and detects active
+  buffs/seals by comparing `UnitBuff` TEXTURES against the spellbook icons
+  (`GetSpellTexture(slot)`). Lightcaller now does the same:
+  - `RebuildSpellBookIndex` indexes the spellbook by base name (text before
+    the first `(`), keeping the highest rank's slot. Rescanned on
+    `LEARNED_SPELL_IN_TAB` and at the start of every `/lcheal` + `/lcutil`.
+  - `SpellKnown` = present in the spellbook scan (authoritative); the old
+    IsSpellKnown/GetSpellIdForName probe chain is now only a fallback when
+    the spellbook API is missing.
+  - `CastKnownSpell` casts by spellbook slot (Pally Power's method), with
+    `CastSpellByName` fallback.
+  - Seal detection (`RefreshSeal`) matches buff TEXTURES against the seal
+    icons from the spellbook first, static spell IDs second, tooltip scan
+    last. Blessing presence (`HasBlessing`) matches the blessing's icon
+    first, static IDs second. This is immune to octowow spell-ID
+    renumbering and rank-suffix/tooltip text differences.
+  - `/lcstatus` reports the spellbook-scan state, per-seal slot/icon
+    resolution, and the seal icon-set size — use it when diagnosing.

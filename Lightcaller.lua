@@ -54,7 +54,8 @@ local lastHealTarget   = nil  -- name of unit targeted just before each cast
 
 -------------------------------------------------------------------------------
 -- Spell Data
--- Cast by NAME via CastSpellByName; IDs are for UnitBuff matching only.
+-- Casts go through CastKnownSpell (spellbook slot, Pally Power model);
+-- static IDs are a secondary buff-matching fallback.
 -- Holy Light:   R1=635  R2=647  R3=653  R4=1022  R5=1026  R6=10261  R7=27102  R8=? (max learned rank used)
 -- Flash of Light: 1400 (base name only; rank suffixes appended at cast time)
 -- Holy Shock:   20473 (single spell, cooldown-gated)
@@ -110,12 +111,22 @@ local function Debug(msg)
 end
 
 -------------------------------------------------------------------------------
--- Known-rank detection (Tidecaller probe chain)
--- SuperWoW IsSpellKnown may not exist; nampower GetSpellIdForName is the
--- fallback. No probe => conservative: rank 1 only.
+-- Known-rank detection (Pally Power model: scan the spellbook directly)
+--
+-- Pally Power (TurtleWoW) never probes names -- it walks the spellbook with
+-- GetSpellName(i, BOOKTYPE_SPELL), matches the base name, and records the
+-- book SLOT of the highest learned rank; casts go through CastSpell(slot,
+-- BOOKTYPE_SPELL). Name-based probes (IsSpellKnown / GetSpellIdForName)
+-- are fragile on this client (rank suffix format, octowow renames), so the
+-- spellbook scan is primary and the probes are only a fallback.
+--
+-- Buff detection does NOT use slots: UnitBuff returns spell IDs, and slot
+-- numbers must never be matched against them (SuperTotem rule). Buff IDs
+-- come from the static tables, validated at runtime against the spellbook.
 -------------------------------------------------------------------------------
 
-local knownCache = {}
+local knownCache = {}      -- name -> true/false (probe fallback results)
+local spellBookIndex = nil -- built lazily: canonicalName -> { slot, rankText, rankNum }
 local spellKnownProbe = nil
 do
     if type(IsSpellKnown) == "function" then
@@ -123,34 +134,105 @@ do
             local ok, res = pcall(IsSpellKnown, name)
             return ok and (res == 1 or res == true)
         end
-        Print("Known-rank check: SuperWoW IsSpellKnown")
     elseif type(GetSpellIdForName) == "function" then
         spellKnownProbe = function(name)
             local ok, sid = pcall(GetSpellIdForName, name)
             return ok and sid and sid ~= 0
         end
-        Print("Known-rank check: nampower GetSpellIdForName")
     end
 end
 
+-- Build/refresh the spellbook index. Returns true if the scan ran.
+-- Rank parsing uses plain find/sub only (Lua 5.0: no string.match).
+local function RebuildSpellBookIndex()
+    if type(GetSpellName) ~= "function" or type(BOOKTYPE_SPELL) == "nil" then
+        return false
+    end
+    spellBookIndex = {}
+    local i = 1
+    while true do
+        local spellName, spellRank = GetSpellName(i, BOOKTYPE_SPELL)
+        if not spellName then break end
+        -- Base name = text before the first "(" (covers "(Rank N)" and any
+        -- custom suffix octowow uses).
+        local baseName = spellName
+        local paren = string.find(spellName, "(", 1, true)
+        if paren then
+            baseName = string.sub(spellName, 1, paren - 1)
+        end
+        -- Rank number from the suffix, or 1 when there is no suffix.
+        local rankNum = 1
+        local rankText = spellRank
+        if rankText then
+            local s = string.find(rankText, "Rank ", 1, true)
+            if s then
+                local digits = string.sub(rankText, s + 5)
+                local e = string.find(digits, "%D")
+                if e then digits = string.sub(digits, 1, e - 1) end
+                rankNum = tonumber(digits) or 1
+            end
+        end
+        local entry = spellBookIndex[baseName]
+        if not entry or rankNum >= entry.rankNum then
+            spellBookIndex[baseName] = { slot = i, rankText = rankText, rankNum = rankNum }
+        end
+        i = i + 1
+    end
+    return true
+end
+
+local function GetSpellBookSlot(name)
+    if not spellBookIndex then
+        if not RebuildSpellBookIndex() then return nil end
+    end
+    local entry = spellBookIndex[name]
+    if entry then return entry.slot end
+    return nil
+end
+
+-- True if the spell is learned. Spellbook scan first (authoritative);
+-- probe chain only when the scan is unavailable.
 local function SpellKnown(name)
+    local slot = GetSpellBookSlot(name)
+    if slot then return true end
+    if spellBookIndex then
+        -- Scan ran and the spell is not in the book: definitively unknown.
+        return false
+    end
+    -- No spellbook API: fall back to the probe chain / conservative default.
     if knownCache[name] ~= nil then return knownCache[name] end
     local known
     if spellKnownProbe then
         known = spellKnownProbe(name) and true or false
     else
-        -- No probe: assume only the base rank (no "(Rank" suffix) is learned.
         known = (string.find(name, "(Rank", 1, true) == nil)
     end
     knownCache[name] = known
     return known
 end
 
+-- Cast a known spell. Pally Power casts by spellbook slot; CastSpellByName
+-- is the fallback when the slot is unknown (probe-only mode).
+local function CastKnownSpell(name)
+    local slot = GetSpellBookSlot(name)
+    if slot and type(CastSpell) == "function" and type(BOOKTYPE_SPELL) then
+        CastSpell(slot, BOOKTYPE_SPELL)
+        return true
+    end
+    CastSpellByName(name)
+    return true
+end
+
 local function ProbeKnownRanks()
+    RebuildSpellBookIndex()
     for _, n in ipairs(HL_RANK_NAMES)    do SpellKnown(n) end
     for _, n in ipairs(FLASH_RANK_NAMES) do SpellKnown(n) end
     SpellKnown("Holy Shock")
     for _, n in ipairs(SEAL_NAMES)       do SpellKnown(n) end
+    SpellKnown("Judgement")
+    for _, b in ipairs({ "Blessing of Kings", "Blessing of Wisdom", "Blessing of Sanctuary" }) do
+        SpellKnown(b)
+    end
 end
 
 -------------------------------------------------------------------------------
@@ -550,7 +632,7 @@ local function HealMembers()
                         and IsSpellReady("Holy Shock")
         if hsReady then
             TargetAndRecord(topUnit)
-            CastSpellByName("Holy Shock")
+            CastKnownSpell("Holy Shock")
             TargetLastTarget()
             Debug(string.format("Holy Shock CRISIS on %s (pressure=%.2f)", UnitName(topUnit) or "?", topPressure))
             return
@@ -558,7 +640,7 @@ local function HealMembers()
         local rank, req, eff = PickHLRank(topUnit, true)
         if rank then
             TargetAndRecord(topUnit)
-            CastSpellByName(HL_RANK_NAMES[rank])
+            CastKnownSpell(HL_RANK_NAMES[rank])
             TargetLastTarget()
             Debug(string.format("Holy Light R%d CRISIS on %s (pressure=%.2f)", rank, UnitName(topUnit) or "?", topPressure))
         end
@@ -572,7 +654,7 @@ local function HealMembers()
         for _, unit in ipairs(candidates) do
             if GetHP(unit) < (settings.HS_THRESHOLD or 50) then
                 TargetAndRecord(unit)
-                CastSpellByName("Holy Shock")
+                CastKnownSpell("Holy Shock")
                 TargetLastTarget()
                 Debug(string.format("Holy Shock on %s (%d%% hp)", UnitName(unit) or "?", math.floor(GetHP(unit))))
                 return
@@ -586,7 +668,7 @@ local function HealMembers()
         local fr = PickFlashRank(topUnit)
         if fr then
             TargetAndRecord(topUnit)
-            CastSpellByName(FLASH_RANK_NAMES[fr])
+            CastKnownSpell(FLASH_RANK_NAMES[fr])
             TargetLastTarget()
             Debug(string.format("Flash of Light R%d on %s (mana=%d%%)", fr, UnitName(topUnit) or "?", math.floor(manaPct)))
             return
@@ -598,7 +680,7 @@ local function HealMembers()
         local rank, req, eff = PickHLRank(topUnit, false)
         if rank then
             TargetAndRecord(topUnit)
-            CastSpellByName(HL_RANK_NAMES[rank])
+            CastKnownSpell(HL_RANK_NAMES[rank])
             TargetLastTarget()
             Debug(string.format("Holy Light R%d on %s (pressure=%.2f eff=%.0f)", rank, UnitName(topUnit) or "?", topPressure, eff))
             return
@@ -610,7 +692,7 @@ local function HealMembers()
         local fr = PickFlashRank(topUnit)
         if fr then
             TargetAndRecord(topUnit)
-            CastSpellByName(FLASH_RANK_NAMES[fr])
+            CastKnownSpell(FLASH_RANK_NAMES[fr])
             TargetLastTarget()
             Debug(string.format("Flash of Light R%d fallback on %s", fr, UnitName(topUnit) or "?"))
         end
@@ -618,7 +700,14 @@ local function HealMembers()
 end
 
 -------------------------------------------------------------------------------
--- Buff checking
+-- Buff checking (Pally Power model: icon/texture matching)
+--
+-- Pally Power tracks buffs by comparing the buff TEXTURE returned by
+-- UnitBuff against the known icon path of each buff/seal. That is
+-- independent of spell IDs (octowow may renumber them) and of tooltip
+-- text (rank suffixes, custom names). We do the same: resolve each seal's
+-- icon from the spellbook via GetSpellTexture(slot), then compare against
+-- UnitBuff textures. Static IDs remain only as a secondary check.
 -------------------------------------------------------------------------------
 
 local function HasBuffById(unit, spellId)
@@ -631,11 +720,43 @@ local function HasBuffById(unit, spellId)
     return false
 end
 
--- Current seal on the player. Preferred path: SuperWoW UnitBuff's 3rd return
--- (spellId, same mechanism as HasBuffIds); map ids to names. Fallback:
--- tooltip prefix scan. On 1.12 a seal buff tooltip reads "Seal of Wisdom"
--- (the buff spell) but the cast is "Seal of Wisdom(Rank N)" -- matching the
--- buff name, not the cast name, is what makes wrong-seal detection work.
+-- Icon path of a spell's book slot (nil if unknown). Used for buff-texture
+-- matching, Pally Power style.
+local function GetSpellIcon(name)
+    local slot = GetSpellBookSlot(name)
+    if not slot or type(GetSpellTexture) ~= "function" or type(BOOKTYPE_SPELL) == "nil" then
+        return nil
+    end
+    local ok, tex = pcall(GetSpellTexture, slot, BOOKTYPE_SPELL)
+    if ok and tex then return tex end
+    return nil
+end
+
+-- Seal icon set: { ["Interface\\...\\icon.tga"] = sealName, ... } built from
+-- the spellbook icons of all known seals. Rebuilt whenever the spellbook is
+-- rescanned (RebuildSpellBookIndex replaces spellBookIndex; the set keys off
+-- its identity).
+local sealIconSet = nil
+local sealIconVersion = nil
+
+local function BuildSealIconSet()
+    local set = {}
+    for _, seal in ipairs(SEAL_NAMES) do
+        local tex = GetSpellIcon(seal)
+        if tex then set[tex] = seal end
+    end
+    return set
+end
+
+local function GetSealIconSet()
+    if not sealIconSet or sealIconVersion ~= spellBookIndex then
+        sealIconSet = BuildSealIconSet()
+        sealIconVersion = spellBookIndex
+    end
+    return sealIconSet
+end
+
+
 local SEAL_BUFF_IDS = {
     [21183] = "Seal of the Crusader",
     [20288] = "Seal of Righteousness",
@@ -646,6 +767,21 @@ local SEAL_BUFF_IDS = {
 local currentSeal = nil
 local function RefreshSeal()
     currentSeal = nil
+
+    -- 1. Icon match (Pally Power style).
+    local iconSet = GetSealIconSet()
+    for i = 1, 32 do
+        local tex = UnitBuff("player", i)
+        if not tex then break end
+        local name = iconSet[tex]
+        if name then
+            currentSeal = name
+            break
+        end
+    end
+    if currentSeal then return end
+
+    -- 2. Static spell IDs.
     for i = 1, 32 do
         local _, _, buffId = UnitBuff("player", i)
         if not buffId then break end
@@ -656,6 +792,8 @@ local function RefreshSeal()
         end
     end
     if currentSeal then return end
+
+    -- 3. Tooltip prefix scan.
     for i = 1, 32 do
         local texture = UnitBuff("player", i)
         if not texture then break end
@@ -709,7 +847,7 @@ local function DoSeal()
     end
     RefreshSeal()
     if currentSeal == want then return false end
-    CastSpellByName(want)
+    CastKnownSpell(want)
     Debug("Cast seal: " .. want .. (currentSeal and (" (was " .. currentSeal .. ")") or ""))
     return true
 end
@@ -721,10 +859,11 @@ local function DoJudgement()
     if not IsSpellReady("Judgement") then return false end
     if not UnitExists("target") or not UnitIsConnected("target") then return false end
     if UnitIsDeadOrGhost("target") then return false end
-    CastSpellByName("Judgement")
+    CastKnownSpell("Judgement")
     Debug("Judgement on " .. (UnitName("target") or "?"))
     return true
 end
+
 
 -- Blessing spell name lookup. Defined here (NOT in the slash-command
 -- section below) because DoBuffs calls it at runtime; a later definition
@@ -742,11 +881,29 @@ local function BlessSpell(key)
     return nil
 end
 
+-- Blessing presence check: icon match first (Pally Power style, immune to
+-- ID renumbering), static IDs as fallback.
+local function HasBlessing(unit, spellName)
+    local icon = GetSpellIcon(spellName)
+    if icon then
+        for i = 1, 32 do
+            local tex = UnitBuff(unit, i)
+            if not tex then break end
+            if tex == icon then return true end
+        end
+    end
+    local ids = BUFF_IDS[spellName]
+    if ids then
+        return HasBuffById(unit, ids[1])
+    end
+    return false
+end
+
 local function DoBuffs()
     -- Self blessing (radio selection)
     local selfSpell = BlessSpell(settings.BLESSING_SELF)
-    if selfSpell and SpellKnown(selfSpell) and not HasBuffById("player", BUFF_IDS[selfSpell][1]) then
-        CastSpellByName(selfSpell)
+    if selfSpell and SpellKnown(selfSpell) and not HasBlessing("player", selfSpell) then
+        CastKnownSpell(selfSpell)
         Debug(string.format("%s on player", selfSpell))
         return true
     end
@@ -754,9 +911,9 @@ local function DoBuffs()
     local p1Spell = BlessSpell(settings.BLESSING_PARTY1)
     if p1Spell and SpellKnown(p1Spell) and UnitExists("party1")
        and not UnitIsDeadOrGhost("party1") and UnitIsConnected("party1")
-       and IsUnitInRange("party1") and not HasBuffById("party1", BUFF_IDS[p1Spell][1]) then
+       and IsUnitInRange("party1") and not HasBlessing("party1", p1Spell) then
         TargetAndRecord("party1")
-        CastSpellByName(p1Spell)
+        CastKnownSpell(p1Spell)
         TargetLastTarget()
         Debug(p1Spell .. " on party1 (" .. (UnitName("party1") or "?") .. ")")
         return true
@@ -840,6 +997,7 @@ eventFrame:SetScript("OnEvent", function()
 
     elseif event == "LEARNED_SPELL_IN_TAB" then
         knownCache = {}
+        spellBookIndex = nil   -- force a rescan; seal icon set follows
 
     elseif event == "VARIABLES_LOADED" then
         InitBanzai()
@@ -1170,9 +1328,30 @@ SlashCmdList["LCSTATUS"] = function()
     Print("  Holy Light known: " .. table.concat(hlParts, " "))
     Print("  Flash known:      " .. table.concat(flParts, " "))
     Print("  Holy Shock known: " .. (SpellKnown("Holy Shock") and "Y" or "n"))
-    if not spellKnownProbe then
-        Print("  WARNING: no known-spell API; assuming base ranks only.")
+    if spellBookIndex then
+        local count = 0
+        for _ in pairs(spellBookIndex) do count = count + 1 end
+        Print("  Spellbook scan: active (" .. count .. " distinct spells indexed)")
+    else
+        Print("  Spellbook scan: UNAVAILABLE (GetSpellName/BOOKTYPE_SPELL missing)")
+        if not spellKnownProbe then
+            Print("  WARNING: no known-spell API; assuming base ranks only.")
+        end
     end
+
+    -- Seal spellbook slots + icons (diagnostics for the icon-match path)
+    local sealParts = {}
+    for _, seal in ipairs(SEAL_NAMES) do
+        local slot = GetSpellBookSlot(seal)
+        local icon = GetSpellIcon(seal)
+        table.insert(sealParts, string.format("%s:slot=%s:icon=%s",
+              string.sub(seal, 10, 14), slot or "-", icon and "y" or "n"))
+    end
+    Print("  Seals: " .. table.concat(sealParts, "  "))
+    local iconSet = GetSealIconSet()
+    local iconCount = 0
+    for _ in pairs(iconSet) do iconCount = iconCount + 1 end
+    Print("  Seal icon set: " .. iconCount .. " icons")
 
     Print("  Seal: " .. ((settings.SEAL_ENABLED and settings.SEAL_ENABLED ~= "") and settings.SEAL_ENABLED or "none"))
     RefreshSeal()

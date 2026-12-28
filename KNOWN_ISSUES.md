@@ -61,6 +61,39 @@ site to a GLOBAL (nil) because no local was in scope at compile time.
 helpers must precede their first runtime caller; lupa parse checks cannot
 catch forward references.
 
+## 5. Seals/blessings still not firing after fixes 1-4 (REWORKED — Pally Power model)
+
+**Symptom:** Even after the checkbox fix and the BlessSpell fix, seals and
+blessings still did not get cast in game.
+
+**Root cause (analysis):** Lightcaller's known-spell detection relied on
+name probes (`IsSpellKnown` / nampower `GetSpellIdForName`) with guessed
+rank-suffix formats, and buff detection relied on tooltip text / static
+spell IDs. On this client (octowow custom content) both can silently fail:
+a probe miss makes `SpellKnown` return false, so `DoSeal`/`DoBuffs` bail
+out without casting; wrong buff IDs make presence checks always/never true.
+The TurtleWoW PallyPower addons (studied: ShikawaLePaladin/PallyPowerTW,
+Azgaardian/PallyPower-Turtle) avoid all of this: spellbook scan for
+learning, spellbook SLOT casts, and buff detection by icon texture.
+
+**Fix:** adopted the Pally Power model wholesale —
+- `RebuildSpellBookIndex`: `GetSpellName(i, BOOKTYPE_SPELL)` scan, base
+  name = text before first `(`, highest learned rank's slot kept.
+- `SpellKnown`: spellbook scan authoritative; probe chain only as fallback.
+- `CastKnownSpell`: `CastSpell(slot, BOOKTYPE_SPELL)` (Pally Power's cast
+  path), `CastSpellByName` fallback.
+- `RefreshSeal`: buff TEXTURE vs spellbook-icon match first (Pally Power's
+  seal detection), static IDs second, tooltip scan last.
+- `HasBlessing`: icon match first, static IDs second.
+- Spellbook rescanned on `LEARNED_SPELL_IN_TAB` and at the top of every
+  `/lcheal` and `/lcutil` press.
+- `/lcstatus` diagnostics: spellbook-scan state, per-seal slot/icon, icon-
+  set size.
+
+**Verification:** in game — `/lcstatus` should show `Spellbook scan:
+active`, seal slots/icons resolved, and after `/lcutil` the `Active seal
+buff:` line should show the selected seal.
+
 ## 3. Blessing selection (NEW FEATURE)
 
 Old behavior auto-cast Kings on self and Wisdom on every member missing it.
