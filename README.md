@@ -16,6 +16,8 @@ follows the main (shaman tank) and heals/buffs through two binds.
 | `/lcutil` | Utility pass — follow party1, seal, judgement, buffs |
 | `/lcui` | Toggle settings window |
 | `/lcseal` | Cycle seal choice (none → Crusader → Righteousness → Wisdom → Light → Justice) |
+| `/lcbless` | Cycle self blessing (none → Kings → Wisdom → Sanctuary) |
+| `/lcpbless` | Toggle party1 Wisdom blessing |
 | `/lcdebug` | Toggle debug output |
 | `/lcstatus` | Healing power, known ranks, per-member pressure |
 | `/lc` | Help |
@@ -43,17 +45,21 @@ aggro history (Banzai-1.0). Floor 0.75 below 20% HP.
 First applicable action per press, in order:
 
 1. **Follow** party1 (if `FOLLOW_ENABLED`).
-2. **Seal**: cast the selected seal if missing or wrong (detected via buff
-   tooltip scan).
+2. **Seal**: cast the selected seal if missing or wrong (detected via the
+   buff spell ID from SuperWoW `UnitBuff`, tooltip-scan fallback).
 3. **Judgement** — only when a seal is selected (no seal ⇒ no Judgement).
-4. **Blessing of Kings** on player if missing.
-5. **Blessing of Wisdom** on party/raid members missing it.
+4. **Self blessing** — the selected blessing (Kings / Wisdom / Sanctuary /
+   none) on the player if missing.
+5. **Party1 blessing** — Wisdom on party1 if selected and missing (dual-box
+   starting point; pally-power integration planned later).
 
 ## Settings (`/lcui`)
 
 Checkboxes: enable/disable Holy Shock, Flash of Light, Holy Light; seal
 choice (radio — none disables Judgement; **Seal of Wisdom** is the default);
-follow on/off. Persisted in `LightcallerDB`.
+self blessing (radio: Kings — default / Wisdom / Sanctuary / none); party1
+blessing (checkbox, Wisdom — default on); follow on/off. Persisted in
+`LightcallerDB`.
 
 ## Known-rank detection
 
@@ -78,4 +84,21 @@ octowow re-ranks them, `BUFF_IDS` needs updating (check `/lcstatus`).
 
 ## Local Changes
 
-(none yet — initial version)
+### 2026-12 seal checkbox fix + blessing selection (client commit after `eb0192c`)
+
+- **Fix: seal checkboxes never stuck.** `GetChecked()` on 1.12 returns `1` or
+  `nil`, and `SetChecked(true)` does not stick; the old handler compared
+  `GetChecked() == 1` against a widget that had been set with a boolean, so
+  every seal click read back unchecked and only the initial "None" state ever
+  rendered. Checkboxes now keep their own boolean state (`cb.checked`), set
+  the widget with a literal `1`, and radio groups re-sync through
+  `SetCheckbox`/`RefreshUI` (also after `/lcseal`).
+- **Fix: seal detection hardened.** `RefreshSeal` now matches the buff's
+  spell ID (SuperWoW `UnitBuff` 3rd return) against the seal buff IDs first;
+  the tooltip prefix scan is only a fallback. (Symptom this addresses:
+  "Wisdom selected but never casts" if buff detection failed.)
+- **New: blessing selection.** Self-blessing radio (Kings default / Wisdom /
+  Sanctuary / none) and party1 blessing checkbox (Wisdom default) replace the
+  old "Kings on self + Wisdom on everyone missing it" pass. Commands:
+  `/lcbless` cycles self, `/lcpbless` toggles party1. Saved as
+  `BLESSING_SELF` / `BLESSING_PARTY1` in `LightcallerDB`.

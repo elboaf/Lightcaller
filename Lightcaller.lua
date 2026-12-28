@@ -26,6 +26,8 @@ LightcallerDB = LightcallerDB or {
     ENABLE_FLASH       = true,      -- Flash of Light (low-mana instant heal)
     ENABLE_HOLY_LIGHT  = true,
     SEAL_ENABLED       = "Seal of Wisdom",  -- nil/"" = none (also disables Judgement)
+    BLESSING_SELF      = "Kings",      -- nil/"" = none; "Kings"|"Wisdom"|"Sanctuary"
+    BLESSING_PARTY1    = "Wisdom",     -- nil/"" = off; "Wisdom" cast on party1
     FOLLOW_ENABLED     = true,
     FOLLOW_TARGET_UNIT = "party1",
 }
@@ -629,22 +631,31 @@ local function HasBuffById(unit, spellId)
     return false
 end
 
-local function HasBuffIds(unit, idTable)
-    for i = 1, 32 do
-        local _, _, buffId = UnitBuff(unit, i)
-        if not buffId then break end
-        for _, id in ipairs(idTable) do
-            if buffId == id then return true end
-        end
-    end
-    return false
-end
-
--- Current seal on the player (spell name or nil). Scans player buffs for any
--- known seal name via tooltip text (seal buffs share icon per seal).
+-- Current seal on the player. Preferred path: SuperWoW UnitBuff's 3rd return
+-- (spellId, same mechanism as HasBuffIds); map ids to names. Fallback:
+-- tooltip prefix scan. On 1.12 a seal buff tooltip reads "Seal of Wisdom"
+-- (the buff spell) but the cast is "Seal of Wisdom(Rank N)" -- matching the
+-- buff name, not the cast name, is what makes wrong-seal detection work.
+local SEAL_BUFF_IDS = {
+    [21183] = "Seal of the Crusader",
+    [20288] = "Seal of Righteousness",
+    [20349] = "Seal of Wisdom",
+    [20271] = "Seal of Light",
+    [20375] = "Seal of Justice",
+}
 local currentSeal = nil
 local function RefreshSeal()
     currentSeal = nil
+    for i = 1, 32 do
+        local _, _, buffId = UnitBuff("player", i)
+        if not buffId then break end
+        local name = SEAL_BUFF_IDS[buffId]
+        if name then
+            currentSeal = name
+            break
+        end
+    end
+    if currentSeal then return end
     for i = 1, 32 do
         local texture = UnitBuff("player", i)
         if not texture then break end
@@ -669,12 +680,11 @@ end
 -------------------------------------------------------------------------------
 -- Utility pass: /lcutil
 -- One action per press, priority order:
---   1. Follow party1 (if enabled and not already following)
+--   1. Follow party1 (if enabled)
 --   2. Seal: cast selected seal if missing or wrong
 --   3. Judgement (only if a seal is selected)
---   4. Blessing of Kings on player (if missing)
---   5. Blessing of Wisdom on party members missing it
---   6. Blessing of Sanctuary on tank (if selected seal set and missing)
+--   4. Self blessing (Kings/Wisdom/Sanctuary per selection, if missing)
+--   5. Party1 blessing (Wisdom if selected, if missing)
 -- Only the FIRST applicable action fires per press.
 -------------------------------------------------------------------------------
 
@@ -717,29 +727,23 @@ local function DoJudgement()
 end
 
 local function DoBuffs()
-    -- Kings on player
-    if SpellKnown("Blessing of Kings") and not HasBuffIds("player", BUFF_IDS["Blessing of Kings"]) then
-        CastSpellByName("Blessing of Kings")
-        Debug("Kings on player")
+    -- Self blessing (radio selection)
+    local selfSpell = BlessSpell(settings.BLESSING_SELF)
+    if selfSpell and SpellKnown(selfSpell) and not HasBuffById("player", BUFF_IDS[selfSpell][1]) then
+        CastSpellByName(selfSpell)
+        Debug(string.format("%s on player", selfSpell))
         return true
     end
-    -- Wisdom on party/raid missing it
-    if SpellKnown("Blessing of Wisdom") then
-        local done = false
-        IterateMembers(function(unit)
-            if done or unit == "player" then return end
-            if not UnitExists(unit) or UnitIsDeadOrGhost(unit) then return end
-            if not UnitIsConnected(unit) then return end
-            if not IsUnitInRange(unit) then return end
-            if not HasBuffIds(unit, BUFF_IDS["Blessing of Wisdom"]) then
-                TargetAndRecord(unit)
-                CastSpellByName("Blessing of Wisdom")
-                TargetLastTarget()
-                Debug("Wisdom on " .. UnitName(unit))
-                done = true
-            end
-        end)
-        if done then return true end
+    -- Party1 blessing (checkbox; dual-box starting point)
+    local p1Spell = BlessSpell(settings.BLESSING_PARTY1)
+    if p1Spell and SpellKnown(p1Spell) and UnitExists("party1")
+       and not UnitIsDeadOrGhost("party1") and UnitIsConnected("party1")
+       and IsUnitInRange("party1") and not HasBuffById("party1", BUFF_IDS[p1Spell][1]) then
+        TargetAndRecord("party1")
+        CastSpellByName(p1Spell)
+        TargetLastTarget()
+        Debug(p1Spell .. " on party1 (" .. (UnitName("party1") or "?") .. ")")
+        return true
     end
     return false
 end
@@ -859,16 +863,28 @@ local function MakeCheckbox(parent, label, x, y, getSetting, setSetting)
     cb:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
     cb:SetWidth(20)
     cb:SetHeight(20)
-    cb:SetChecked(getSetting() and true or false)
+    -- On 1.12 GetChecked() returns 1 or nil; store the state ourselves and
+    -- set the button with a literal 1 (SetChecked(true) does not stick).
+    cb.checked = getSetting() and true or false
+    cb:SetChecked(cb.checked and 1 or nil)
     local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     lbl:SetPoint("LEFT", cb, "RIGHT", 2, 0)
     lbl:SetText(label)
     lbl:SetTextColor(0.85, 0.85, 0.85)
     lbl:SetJustifyH("LEFT")
     cb:SetScript("OnClick", function()
-        setSetting(cb:GetChecked() == 1)
+        cb.checked = not cb.checked
+        cb:SetChecked(cb.checked and 1 or nil)
+        setSetting(cb.checked)
     end)
     return cb
+end
+
+-- Sync one checkbox's visual + bookkeeping state to a value (used by radio
+-- groups so external changes, e.g. /lcseal, are reflected in the UI).
+local function SetCheckbox(cb, on)
+    cb.checked = on and true or false
+    cb:SetChecked(cb.checked and 1 or nil)
 end
 
 local function BuildUIFrame()
@@ -921,39 +937,101 @@ local function BuildUIFrame()
         settings.SEAL_ENABLED       = name
         LightcallerDB.SEAL_ENABLED  = name
         for _, entry in ipairs(sealCbs) do
-            entry.cb:SetChecked(entry.name == name)
+            SetCheckbox(entry.cb, entry.name == name)
         end
     end
     local sy = -134
     for _, seal in ipairs(SEAL_NAMES) do
         local cb = MakeCheckbox(f, seal, 14, sy,
             function() return settings.SEAL_ENABLED == seal end,
-            function(v) if v then SetSeal(seal) else SetSeal("") end end)
+            function(v) if v then SetSeal(seal) end end)
         table.insert(sealCbs, { cb = cb, name = seal })
         sy = sy - 22
     end
-    -- "None" option
+    -- "None" option (radio: selecting a seal clears this one)
     local noneCb = MakeCheckbox(f, "None", 14, sy,
         function() return not settings.SEAL_ENABLED or settings.SEAL_ENABLED == "" end,
         function(v) if v then SetSeal("") end end)
     table.insert(sealCbs, { cb = noneCb, name = "" })
 
+    -- Blessing choice: self row and party1 row (dual-box starting point;
+    -- expand later for pally-power integration).
+    local blessLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    blessLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, sy - 26)
+    blessLabel:SetText("Blessing (/lcutil)")
+    blessLabel:SetTextColor(1.0, 0.82, 0.0)
+
+    -- Row 1: self blessing (radio; None disables)
+    local selfLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    selfLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, sy - 42)
+    selfLabel:SetText("Self:")
+    selfLabel:SetTextColor(0.85, 0.85, 0.85)
+
+    local blessNames = { "Kings", "Wisdom", "Sanctuary" }
+    local selfCbs = {}
+    local function SetSelfBless(name)
+        settings.BLESSING_SELF       = name
+        LightcallerDB.BLESSING_SELF  = name
+        for _, entry in ipairs(selfCbs) do
+            SetCheckbox(entry.cb, entry.name == name)
+        end
+    end
+    local by = sy - 58
+    for _, bn in ipairs(blessNames) do
+        local cb = MakeCheckbox(f, bn, 14, by,
+            function() return settings.BLESSING_SELF == bn end,
+            function(v) if v then SetSelfBless(bn) end end)
+        table.insert(selfCbs, { cb = cb, name = bn })
+        by = by - 22
+    end
+    local noneSelfCb = MakeCheckbox(f, "None", 14, by,
+        function() return not settings.BLESSING_SELF or settings.BLESSING_SELF == "" end,
+        function(v) if v then SetSelfBless("") end end)
+    table.insert(selfCbs, { cb = noneSelfCb, name = "" })
+
+    -- Row 2: party1 blessing (checkbox; off = don't touch party1)
+    local party1Cb = MakeCheckbox(f, "Party1: Wisdom", 14, by - 26,
+        function() return settings.BLESSING_PARTY1 == "Wisdom" end,
+        function(v)
+            local name = v and "Wisdom" or ""
+            settings.BLESSING_PARTY1      = name
+            LightcallerDB.BLESSING_PARTY1 = name
+        end)
+
     -- Follow
     local followLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    followLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, sy - 26)
+    followLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, by - 52)
     followLabel:SetText("Follow (/lcutil)")
     followLabel:SetTextColor(1.0, 0.82, 0.0)
 
-    MakeCheckbox(f, "Follow party1", 14, sy - 42,
+    MakeCheckbox(f, "Follow party1", 14, by - 68,
         function() return settings.FOLLOW_ENABLED end,
         function(v) settings.FOLLOW_ENABLED = v; LightcallerDB.FOLLOW_ENABLED = v end)
 
-    -- Size the frame to fit: last element sits at sy-42, plus margin.
-    f:SetHeight(math.abs(sy - 42) + 30)
+    -- Size the frame to fit: last element sits at by-68, plus margin.
+    f:SetHeight(math.abs(by - 68) + 30)
 
     f:Hide()
     uiFrame = f
+    uiFrame.sealCbs = sealCbs
+    uiFrame.selfCbs = selfCbs
+    uiFrame.party1Cb = party1Cb
     return f
+end
+
+-- Push saved settings into the visible UI (checkbox visuals can drift when
+-- the DB changes from elsewhere, e.g. /lcseal).
+local function RefreshUI()
+    if not uiFrame then return end
+    for _, entry in ipairs(uiFrame.sealCbs or {}) do
+        SetCheckbox(entry.cb, entry.name == (settings.SEAL_ENABLED or ""))
+    end
+    for _, entry in ipairs(uiFrame.selfCbs or {}) do
+        SetCheckbox(entry.cb, entry.name == (settings.BLESSING_SELF or ""))
+    end
+    SetCheckbox(uiFrame.party1Cb, settings.BLESSING_PARTY1 == "Wisdom")
+    -- heal/follow checkboxes resync from their own bookkeeping on next click;
+    -- they are simple toggles and never change behind the UI's back.
 end
 
 -------------------------------------------------------------------------------
@@ -966,6 +1044,8 @@ local function PrintUsage()
     Print("  /lcutil     - Buffs + seal + judgement + follow party1")
     Print("  /lcui       - Toggle settings window")
     Print("  /lcseal     - Cycle seal choice (none -> Crusader -> Righteousness -> Wisdom -> Light -> Justice)")
+    Print("  /lcbless    - Cycle self blessing (none -> Kings -> Wisdom -> Sanctuary)")
+    Print("  /lcpbless   - Toggle party1 Wisdom blessing")
     Print("  /lcdebug    - Toggle debug output")
     Print("  /lcstatus   - Show healing power and known ranks")
     Print("  /lc         - Show this help")
@@ -984,6 +1064,7 @@ end
 SLASH_LCUI1 = "/lcui"
 SlashCmdList["LCUI"] = function()
     if not uiFrame then BuildUIFrame() end
+    RefreshUI()
     if uiFrame:IsShown() then
         uiFrame:Hide()
     else
@@ -1003,11 +1084,58 @@ SlashCmdList["LCSEAL"] = function()
     if nextIdx > table.getn(order) then nextIdx = 1 end
     settings.SEAL_ENABLED      = order[nextIdx]
     LightcallerDB.SEAL_ENABLED = order[nextIdx]
+    RefreshUI()
     if order[nextIdx] == "" then
         Print("Seal: none (Judgement disabled)")
     else
         Print("Seal: " .. order[nextIdx])
     end
+end
+
+local BLESSING_NAMES = {
+    { key = "Kings",     spell = "Blessing of Kings" },
+    { key = "Wisdom",    spell = "Blessing of Wisdom" },
+    { key = "Sanctuary", spell = "Blessing of Sanctuary" },
+}
+
+local function BlessSpell(key)
+    for _, b in ipairs(BLESSING_NAMES) do
+        if b.key == key then return b.spell end
+    end
+    return nil
+end
+
+SLASH_LCBLESS1 = "/lcbless"
+SlashCmdList["LCBLESS"] = function()
+    local order = { "", "Kings", "Wisdom", "Sanctuary" }
+    local cur = settings.BLESSING_SELF or ""
+    local nextIdx = 1
+    for i, name in ipairs(order) do
+        if name == cur then nextIdx = i + 1; break end
+    end
+    if nextIdx > table.getn(order) then nextIdx = 1 end
+    settings.BLESSING_SELF      = order[nextIdx]
+    LightcallerDB.BLESSING_SELF = order[nextIdx]
+    RefreshUI()
+    if order[nextIdx] == "" then
+        Print("Self blessing: none")
+    else
+        Print("Self blessing: " .. order[nextIdx])
+    end
+end
+
+SLASH_LCPLESS1 = "/lcpbless"
+SlashCmdList["LCPBLESS"] = function()
+    if settings.BLESSING_PARTY1 == "Wisdom" then
+        settings.BLESSING_PARTY1      = ""
+        LightcallerDB.BLESSING_PARTY1 = ""
+        Print("Party1 blessing: off")
+    else
+        settings.BLESSING_PARTY1      = "Wisdom"
+        LightcallerDB.BLESSING_PARTY1 = "Wisdom"
+        Print("Party1 blessing: Wisdom")
+    end
+    RefreshUI()
 end
 
 SLASH_LCDEBUG1 = "/lcdebug"
@@ -1045,6 +1173,8 @@ SlashCmdList["LCSTATUS"] = function()
     Print("  Seal: " .. ((settings.SEAL_ENABLED and settings.SEAL_ENABLED ~= "") and settings.SEAL_ENABLED or "none"))
     RefreshSeal()
     Print("  Active seal buff: " .. (currentSeal or "none detected"))
+    Print("  Self blessing: " .. ((settings.BLESSING_SELF and settings.BLESSING_SELF ~= "") and settings.BLESSING_SELF or "none")
+          .. "   Party1 blessing: " .. ((settings.BLESSING_PARTY1 and settings.BLESSING_PARTY1 ~= "") and settings.BLESSING_PARTY1 or "off"))
     Print("  Follow: " .. ((settings.FOLLOW_ENABLED and "ON" or "OFF") .. " -> " .. (settings.FOLLOW_TARGET_UNIT or "party1")))
 
     -- Per-member pressure
