@@ -61,7 +61,31 @@ site to a GLOBAL (nil) because no local was in scope at compile time.
 helpers must precede their first runtime caller; lupa parse checks cannot
 catch forward references.
 
-## 5. Seals/blessings still not firing after fixes 1-4 (REWORKED — Pally Power model)
+## 6. Blessings never cast while seal works (FIXED — da03c4b)
+
+**Symptom:** After the Pally Power rework, the seal casts but blessings
+never do, regardless of selection.
+
+**Root cause:** `DoFollow()` returned `true` whenever party1 existed, and
+`UtilPass` fires only the FIRST applicable action per press — so with
+follow enabled and party1 present, every press stopped at DoFollow. The
+seal "worked" because it was cast once early (before the buff existed, the
+pass reached DoSeal on that press); after the seal buff appeared, DoSeal
+returned false and the press died at DoFollow before ever reaching
+DoBuffs. Blessings were unreachable, not broken.
+
+**Fix:** `DoFollow` now returns nil — the follow intent is satisfied by the
+`FollowUnit` call itself (sibling precedent: Tidecaller/Mooncaller call it
+unconditionally). The press falls through to seal → Judgement → blessings.
+Also added debug lines (visible with `/lcdebug`) explaining why a selected
+party1 blessing did not fire (party1 missing / not in spellbook / already
+present).
+
+**Note:** `BLESSING_PARTY1` is currently saved as `""` (off) in
+SavedVariables and `BLESSING_SELF` is absent (defaults to Kings) — re-check
+the party1 box in `/lcui` if you want Wisdom on party1.
+
+## 5. Seals/blessings still not firing after fixes 1-4 (REWORKED — Pally Power model, 157b2f7)
 
 **Symptom:** Even after the checkbox fix and the BlessSpell fix, seals and
 blessings still did not get cast in game.

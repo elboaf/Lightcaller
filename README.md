@@ -134,3 +134,8 @@ octowow re-ranks them, `BUFF_IDS` needs updating (check `/lcstatus`).
     renumbering and rank-suffix/tooltip text differences.
   - `/lcstatus` reports the spellbook-scan state, per-seal slot/icon
     resolution, and the seal icon-set size — use it when diagnosing.
+- **Fix: blessings unreachable while follow is on (da03c4b).** `DoFollow`
+  returned `true` whenever party1 existed, so `/lcutil`'s one-action-per-
+  press gate always stopped there — seal worked (cast once before the buff
+  existed) but DoBuffs was never reached. `DoFollow` now returns nil; the
+  press falls through to seal → Judgement → blessings. KNOWN_ISSUES #6.
