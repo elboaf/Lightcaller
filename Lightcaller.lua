@@ -1077,9 +1077,13 @@ end
 local ppFrame = CreateFrame("Frame")
 ppFrame:RegisterEvent("CHAT_MSG_ADDON")
 ppFrame:SetScript("OnEvent", function()
+    -- THIS client's CHAT_MSG_ADDON layout (confirmed in PallyPowerTW and
+    -- SuperCleveRoidMacros): arg1 = prefix, arg2 = message,
+    -- arg3 = channel ("PARTY"/"RAID"), arg4 = sender. Reading the sender
+    -- from arg3 made every message fall through unparseable.
     local prefix, msg = arg1, arg2
     if prefix ~= "PLPWR" then return end
-    PPLC_ParseMessage(arg3, msg)
+    PPLC_ParseMessage(arg4, msg)
 end)
 
 -- Ask Pally Power TW (and any listening paladins) for assignment tables.
