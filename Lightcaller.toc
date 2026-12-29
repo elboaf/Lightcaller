@@ -2,8 +2,10 @@
 ## Title: Lightcaller
 ## Notes: Paladin healer/buffer. /lcheal = healing decision, /lcutil = buffs + seal + judgement + follow.
 ## Author: Rel
-## Version: 1.0
+## Version: 1.1
 ## SavedVariables: LightcallerDB
+## LoadOnDemand: 0
+## Dependencies: PallyPowerTW
 libs\AceLibrary\AceLibrary.lua
 libs\AceEvent-2.0\AceEvent-2.0.lua
 libs\RosterLib-2.0\RosterLib-2.0.lua

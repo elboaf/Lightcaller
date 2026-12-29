@@ -153,3 +153,34 @@ octowow re-ranks them, `BUFF_IDS` needs updating (check `/lcstatus`).
   `SEAL_ENABLED` — only "None" ever appeared checked, and seal casting
   silently stopped. Loop var is now captured in a local, matching the
   blessing loop. KNOWN_ISSUES #8.
+
+### Blessings via Pally Power TW assignments (v1.1)
+- **PallyPowerTW is now a hard dependency** (`## Dependencies: PallyPowerTW`
+  in the TOC). Blessings are driven by Pally Power TW's per-class assignment
+  table (`PallyPower_Assignments[pallyName][classID] = blessingID 0-5`,
+  -1 = none; ids: 0 Wisdom, 1 Might, 2 Salvation, 3 Light, 4 Kings,
+  5 Sanctuary — the same table PPBuddy reads).
+- **The static blessing selection checkboxes are gone.** `/lcutil` walks the
+  roster (self -> party -> raid), resolves each member's class slot in the
+  assignment table, and casts the matching blessing (one cast per press).
+  Buff presence is icon-texture matching against the spellbook entry, as
+  before. Lightcaller also listens to `PLPWR` addon messages (SELF/ASSIGN/
+  MASSIGN) and answers `REQ`, so assignments stay current without PP's UI
+  being open; a rate-limited (2 s) `REQ` fires on load, on `/lcui`, and when
+  a roster paladin has no cached table.
+- **Greater <-> normal toggle:** `BLESSING_GREATER` (default true) picks
+  which learned spell is cast for each assignment — Greater when learned,
+  otherwise the normal rank automatically. Toggle in `/lcui`
+  ("Greater blessings" checkbox) or `/lcgreater`.
+- **`/lcbless` + `/lcpbless` replaced:** `/lcbless` and `/lcpbless` are gone;
+  `/lcselfbless` cycles the paladin's OWN class slot (4) through learned
+  blessings and writes straight into Pally Power TW assignments (and pushes
+  a SELF line to the group). Assign other classes' blessings in Pally Power
+  itself (`/pp`).
+- **Migration:** on first load of v1.1 the old `BLESSING_SELF` (-> paladin
+  slot) and `BLESSING_PARTY1` (-> warrior slot) values are copied into
+  Pally Power TW assignments (only if those slots are empty) and the
+  deprecated keys are cleared.
+- `/lcui` blessing section: "Greater blessings" checkbox plus a status list
+  (one line per learned blessing showing which classes it is assigned to);
+  `/lcstatus` reports assignment-cache state and G/N learned flags.

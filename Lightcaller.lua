@@ -3,9 +3,11 @@ Name: Lightcaller
 Description: Paladin healer/buffer addon for Turtle WoW 1.12 / SuperWoW.
              Two-button design: /lcheal = healing decision (one press, one
              cast), /lcutil = buffs + seal + judgement + follow party1.
+             Blessings are driven by Pally Power TW assignments (per-class
+             blessing table) instead of static selection checkboxes.
              Pressure-based target selection and Holy Light downranking
              mirrored from Tidecaller; Banzai-1.0 aggro integration.
-Dependencies: Banzai-1.0 (AceLibrary, AceEvent-2.0, RosterLib-2.0)
+Dependencies: PallyPowerTW (assignments), Banzai-1.0 (AceLibrary, AceEvent-2.0, RosterLib-2.0)
 Client: TurtleWoW 1.12 / SuperWoW -- Lua 5.0 compatible, no goto
 --]]
 
@@ -26,8 +28,12 @@ LightcallerDB = LightcallerDB or {
     ENABLE_FLASH       = true,      -- Flash of Light (low-mana instant heal)
     ENABLE_HOLY_LIGHT  = true,
     SEAL_ENABLED       = "Seal of Wisdom",  -- nil/"" = none (also disables Judgement)
-    BLESSING_SELF      = "",           -- nil/"" = none; "Kings"|"Wisdom"|"Sanctuary" (only learned blessings are offered; see RefreshBlessingOptions)
-    BLESSING_PARTY1    = "Wisdom",     -- nil/"" = off; "Wisdom" cast on party1
+    BLESSING_SELF      = "",           -- DEPRECATED (kept for migration only): self-blessing
+                                       -- now comes from Pally Power TW assignments (paladin class slot)
+    BLESSING_PARTY1    = "Wisdom",     -- DEPRECATED (kept for migration only): party1 blessing
+                                       -- now comes from Pally Power TW assignments (warrior class slot)
+    BLESSING_GREATER   = true,         -- true = cast Greater Blessings when learned (PP default),
+                                       -- false = normal blessings. Toggled in /lcui.
     FOLLOW_ENABLED     = true,
     FOLLOW_TARGET_UNIT = "party1",
 }
@@ -89,12 +95,7 @@ local SEAL_NAMES = {
     "Seal of Light", "Seal of Justice",
 }
 
--- Buff spell IDs (UnitBuff 3rd return = spellId on this client)
-local BUFF_IDS = {
-    ["Blessing of Kings"]      = { 20217, 20911 },
-    ["Blessing of Wisdom"]     = { 19740, 20913 },
-    ["Blessing of Sanctuary"]  = { 21084 },
-}
+
 
 -------------------------------------------------------------------------------
 -- Utility
@@ -453,6 +454,20 @@ local function IterateMembers(callback)
     end
 end
 
+-- Roster order as a plain table (player first, then party/raid slots). Used
+-- by the blessing pass, which must skip invalid members per-slot and keep
+-- iterating -- a callback cannot return "skip this one, continue".
+local function IterateMembersOrdered()
+    local units = { "player" }
+    local numRaid = GetNumRaidMembers()
+    if numRaid > 0 then
+        for i = 1, numRaid do table.insert(units, "raid" .. i) end
+    else
+        for i = 1, GetNumPartyMembers() do table.insert(units, "party" .. i) end
+    end
+    return units
+end
+
 -------------------------------------------------------------------------------
 -- Pressure Score (Tidecaller model)
 -- Defined BEFORE BuildCandidates so the sort callback resolves it as an
@@ -710,16 +725,6 @@ end
 -- UnitBuff textures. Static IDs remain only as a secondary check.
 -------------------------------------------------------------------------------
 
-local function HasBuffById(unit, spellId)
-    if not spellId or not unit then return false end
-    for i = 1, 32 do
-        local _, _, buffId = UnitBuff(unit, i)
-        if not buffId then break end
-        if buffId == spellId then return true end
-    end
-    return false
-end
-
 -- Icon path of a spell's book slot (nil if unknown). Used for buff-texture
 -- matching, Pally Power style.
 local function GetSpellIcon(name)
@@ -872,75 +877,269 @@ local function DoJudgement()
 end
 
 
--- Blessing spell name lookup. Defined here (NOT in the slash-command
--- section below) because DoBuffs calls it at runtime; a later definition
--- resolves as a nil global on this client.
-local BLESSING_NAMES = {
-    { key = "Kings",     spell = "Blessing of Kings" },
-    { key = "Wisdom",    spell = "Blessing of Wisdom" },
-    { key = "Sanctuary", spell = "Blessing of Sanctuary" },
-}
+-------------------------------------------------------------------------------
+-- Blessings via Pally Power TW assignments
+--
+-- Pally Power TW stores per-paladin blessing assignments in the global
+-- PallyPower_Assignments[pallyName][classID] = blessingID (0-5, -1 = none):
+--   0 Wisdom | 1 Might(Kings) | 2 Salvation | 3 Light | 4 Kings | 5 Sanctuary
+-- (PPBuddy reads the same table directly, so the ids are stable across the
+-- installed builds.) Lightcaller no longer keeps its own blessing selection:
+-- /lcutil looks up each roster member's class slot in the assignments and
+-- casts that blessing on them. The Greater/normal choice is a local setting
+-- (BLESSING_GREATER) that picks which learned rank is cast.
+-------------------------------------------------------------------------------
 
-local function BlessSpell(key)
-    for _, b in ipairs(BLESSING_NAMES) do
-        if b.key == key then return b.spell end
+-- blessingID -> localized PP name. Matches PallyPowerTW locale tables when
+-- loaded; the literal fallback keeps the section self-contained.
+local function PPBlessingName(bid)
+    if type(PallyPower_BlessingID) == "table" and PallyPower_BlessingID[bid] then
+        return PallyPower_BlessingID[bid]
+    end
+    local fallback = { "Wisdom", "Might", "Salvation", "Light", "Kings", "Sanctuary" }
+    return fallback[bid + 1] or ("?" .. tostring(bid))
+end
+
+-- Pally Power TW class id for a unit token (0 Warrior ... 8 Shaman, 9 Pet).
+-- Mirrors PallyPower_GetClassID but resolves locally so Lightcaller does not
+-- depend on PallyPowerTW load order for this mapping.
+local function LCClassID(unit)
+    local cls = UnitClass(unit)
+    if not cls then return nil end
+    if type(PallyPower_ClassID) == "table" then
+        for id, name in pairs(PallyPower_ClassID) do
+            if name == cls then return id end
+        end
+    end
+    local fallback = {
+        ["Warrior"] = 0, ["Rogue"] = 1, ["Priest"] = 2, ["Druid"] = 3,
+        ["Paladin"] = 4, ["Hunter"] = 5, ["Mage"] = 6, ["Warlock"] = 7,
+        ["Shaman"] = 8,
+    }
+    return fallback[cls]
+end
+
+-- Spellbook entry of the blessing that covers blessingID for this paladin.
+-- Greater blessings have a DIFFERENT book slot and icon than the normal ones
+-- (and share the class icon across Wisdom/Might), so every candidate name is
+-- scanned through the spellbook index and matched by icon -- never by name
+-- equality. Returns { name, icon } or nil.
+local function BlessingSlotForID(bid)
+    local base = PPBlessingName(bid)
+    local candidates = { "Blessing of " .. base }
+    if settings.BLESSING_GREATER then
+        table.insert(candidates, 1, "Greater Blessing of " .. base)
+    end
+    if bid == 1 then
+        -- Might and Kings share the Greater Kings icon; both names are valid.
+        table.insert(candidates, "Blessing of Kings")
+        table.insert(candidates, "Greater Blessing of Kings")
+    end
+    for _, spell in ipairs(candidates) do
+        local slot = GetSpellBookSlot(spell)
+        if slot then
+            local icon = GetSpellIcon(spell)
+            if icon then return { name = spell, icon = icon } end
+        end
     end
     return nil
 end
 
--- Blessing presence check: icon match first (Pally Power style, immune to
--- ID renumbering), static IDs as fallback.
-local function HasBlessing(unit, spellName)
-    local icon = GetSpellIcon(spellName)
-    if icon then
-        for i = 1, 32 do
-            local tex = UnitBuff(unit, i)
-            if not tex then break end
-            if tex == icon then return true end
-        end
-    end
-    local ids = BUFF_IDS[spellName]
-    if ids then
-        return HasBuffById(unit, ids[1])
+-- True if the unit carries a buff with this icon texture.
+local function HasBuffIcon(unit, icon)
+    if not icon then return false end
+    for i = 1, 32 do
+        local tex = UnitBuff(unit, i)
+        if not tex then break end
+        if tex == icon then return true end
     end
     return false
 end
 
-local function DoBuffs()
-    -- Self blessing (radio selection)
-    local selfSpell = BlessSpell(settings.BLESSING_SELF)
-    if selfSpell and SpellKnown(selfSpell) and not HasBlessing("player", selfSpell) then
-        CastKnownSpell(selfSpell)
-        Debug(string.format("%s on player", selfSpell))
-        return true
-    elseif settings.BLESSING_SELF and settings.BLESSING_SELF ~= "" then
-        -- Selected but not cast: say why (visible without /lcdebug).
-        if not selfSpell then
-            Debug("Self blessing: unknown selection '" .. settings.BLESSING_SELF .. "'")
-        elseif not SpellKnown(selfSpell) then
-            Debug("Self blessing: " .. selfSpell .. " not in spellbook")
-        elseif HasBlessing("player", selfSpell) then
-            Debug("Self blessing: already present on player")
+-- Effective blessing assignment (blessingID or nil) for a roster member.
+-- Source order: the local assignment table (fed by PPBuddy's PLPWR sync or
+-- the SELF/ASSIGN/MASSIGN addon messages below), then Pally Power TW's own
+-- PallyPower_Assignments global.
+local lcAssignments = {}   -- lcAssignments[pallyName][classID] = blessingID
+
+local function PP_IsActive()
+    return type(PallyPower_Assignments) == "table"
+end
+
+local function LCBlessingFor(name, classID)
+    if not name or not classID then return nil end
+    local local_tbl = lcAssignments[name]
+    if local_tbl and local_tbl[classID] ~= nil and local_tbl[classID] ~= -1 then
+        return local_tbl[classID]
+    end
+    if PP_IsActive() then
+        local pal = PallyPower_Assignments[name]
+        if type(pal) == "table" and pal[classID] ~= nil and pal[classID] ~= -1 then
+            return pal[classID]
         end
     end
-    -- Party1 blessing (checkbox; dual-box starting point)
-    local p1Spell = BlessSpell(settings.BLESSING_PARTY1)
-    if p1Spell and SpellKnown(p1Spell) and UnitExists("party1")
-       and not UnitIsDeadOrGhost("party1") and UnitIsConnected("party1")
-       and IsUnitInRange("party1") and not HasBlessing("party1", p1Spell) then
-        TargetAndRecord("party1")
-        CastKnownSpell(p1Spell)
-        TargetLastTarget()
-        Debug(p1Spell .. " on party1 (" .. (UnitName("party1") or "?") .. ")")
-        return true
-    elseif settings.BLESSING_PARTY1 and settings.BLESSING_PARTY1 ~= "" then
-        -- Selected but not cast: say why (visible without /lcdebug).
-        if not UnitExists("party1") then
-            Debug("Party1 blessing: party1 does not exist")
-        elseif not SpellKnown(p1Spell) then
-            Debug("Party1 blessing: " .. p1Spell .. " not in spellbook")
-        elseif HasBlessing("party1", p1Spell) then
-            Debug("Party1 blessing: already present on party1")
+    return nil
+end
+
+-- Parse Pally Power TW assignment traffic (PP_PREFIX = "PLPWR"). Same wire
+-- formats PPBuddy consumes: "SELF <ranks>@<assignments>", "ASSIGN <pal> <class> <id>",
+-- "MASSIGN <pal> <id>". REQ is answered with our own SELF line so other
+-- paladins learn our assignments when PP's own responder is not present.
+local function PPLC_ParseMessage(sender, msg)
+    if not PP_IsActive() then return end
+    local myName = UnitName("player")
+    if string.find(msg, "^SELF", 1, true) then
+        local assign = string.sub(msg, string.find(msg, "@", 1, true) + 1)
+        if assign then
+            lcAssignments[sender] = lcAssignments[sender] or {}
+            for classID = 0, 9 do
+                local ch = string.sub(assign, classID + 1, classID + 1)
+                if ch == "" then break end
+                lcAssignments[sender][classID] = (ch == "n") and -1 or (tonumber(ch) or -1)
+            end
+            -- A remote paladin's SELF line IS that paladin's assignment table.
+            PallyPower_Assignments[sender] = lcAssignments[sender]
+        end
+    elseif string.find(msg, "^ASSIGN", 1, true) then
+        local _, _, pal, cls, bid = string.find(msg, "^ASSIGN (.+) (.+) (.+)$")
+        cls = tonumber(cls); bid = tonumber(bid)
+        if pal and cls and bid then
+            lcAssignments[pal] = lcAssignments[pal] or {}
+            lcAssignments[pal][cls] = bid
+            PallyPower_Assignments[pal] = lcAssignments[pal]
+        end
+    elseif string.find(msg, "^MASSIGN", 1, true) then
+        local _, _, pal, bid = string.find(msg, "^MASSIGN (.+) (.+)$")
+        bid = tonumber(bid)
+        if pal and bid then
+            lcAssignments[pal] = lcAssignments[pal] or {}
+            for classID = 0, 9 do lcAssignments[pal][classID] = bid end
+            PallyPower_Assignments[pal] = lcAssignments[pal]
+        end
+    elseif msg == "REQ" and sender ~= myName then
+        PPLC_SendSelf()
+    end
+end
+
+local PPLC_SendSelf
+function PPLC_SendSelf()
+    if not PP_IsActive() then return end
+    local myName = UnitName("player")
+    local pal = PallyPower_Assignments[myName]
+    if type(pal) ~= "table" then return end
+    local msg = "SELF nn nn nn nn nn nn nn nn nn @"
+    for classID = 0, 9 do
+        local bid = pal[classID]
+        msg = msg .. ((bid == nil or bid == -1) and "n" or tostring(bid))
+    end
+    SendAddonMessage("PLPWR", msg, GetNumRaidMembers() > 0 and "RAID" or "PARTY")
+end
+
+-- One-time migration of the pre-assignment static blessing selections into
+-- Pally Power TW's own assignment table (paladin class slot = self blessing,
+-- warrior class slot = the old party1 Wisdom blessing), then clears the
+-- deprecated keys so the conversion never repeats.
+local function MigrateLegacyBlessings()
+    if not PP_IsActive() then return end
+    local keyMap = {
+        Kings = 4, Wisdom = 0, Sanctuary = 5,
+    }
+    local myName = UnitName("player")
+    if not myName then return end
+    PallyPower_Assignments[myName] = PallyPower_Assignments[myName] or {}
+    local pal = PallyPower_Assignments[myName]
+    local selfKey = settings.BLESSING_SELF
+    if selfKey and selfKey ~= "" and pal[4] == nil then
+        pal[4] = keyMap[selfKey]
+        Print("Migrated self blessing (" .. selfKey .. ") into Pally Power TW assignments.")
+    end
+    local p1Key = settings.BLESSING_PARTY1
+    if p1Key and p1Key ~= "" and pal[0] == nil then
+        pal[0] = keyMap[p1Key]
+    end
+    LightcallerDB.BLESSING_SELF   = nil
+    LightcallerDB.BLESSING_PARTY1 = nil
+    settings.BLESSING_SELF   = nil
+    settings.BLESSING_PARTY1 = nil
+end
+
+local ppFrame = CreateFrame("Frame")
+ppFrame:RegisterEvent("CHAT_MSG_ADDON")
+ppFrame:SetScript("OnEvent", function()
+    local prefix, msg = arg1, arg2
+    if prefix ~= "PLPWR" then return end
+    PPLC_ParseMessage(arg3, msg)
+end)
+
+-- Ask Pally Power TW (and any listening paladins) for assignment tables.
+-- Rate-limited like PallyPower_RequestSend (2s) so /lcutil spam is safe.
+local lastLCPing = 0
+local function LCPingAssignments()
+    if not PP_IsActive() then return end
+    local now = GetTime()
+    if now - lastLCPing < 2 then return end
+    lastLCPing = now
+    SendAddonMessage("PLPWR", "REQ", GetNumRaidMembers() > 0 and "RAID" or "PARTY")
+end
+
+-- Blessing pass: one assignment-driven cast per /lcutil press, priority
+-- order self -> party1 -> party2.. -> raid. Returns true when a blessing was
+-- cast (the pass gate stops after the first action anyway).
+local function DoBuffs()
+    if not PP_IsActive() then
+        Debug("Blessings: PallyPowerTW assignments not available")
+        return false
+    end
+
+    -- Pull assignment tables from the roster's paladins when nothing is
+    -- cached for them yet (their SELF lines answer our REQ).
+    local missing = false
+    IterateMembers(function(unit)
+        if not UnitExists(unit) or unit == "player" then return end
+        local n = UnitName(unit)
+        if n and LCClassID(unit) ~= nil and not lcAssignments[n] then
+            missing = true
+        end
+    end)
+    if missing then LCPingAssignments() end
+
+    local myClass = LCClassID("player")
+
+    local units = IterateMembersOrdered()
+    for _, unit in ipairs(units) do
+        -- Skip check: the player is always valid; others must exist, be
+        -- alive, connected, visible and in range.
+        local skip = false
+        if unit ~= "player" then
+            if not UnitExists(unit) or UnitIsDeadOrGhost(unit)
+               or not UnitIsConnected(unit) or UnitIsVisible(unit) ~= 1
+               or not IsUnitInRange(unit) then
+                skip = true
+            end
+        end
+
+        local uName = UnitName(unit)
+        local classID = (unit == "player") and myClass or LCClassID(unit)
+
+        if not skip and uName and classID then
+            local bid = LCBlessingFor(uName, classID)
+            if bid then
+                local entry = BlessingSlotForID(bid)
+                if entry then
+                    if not HasBuffIcon(unit, entry.icon) then
+                        if unit ~= "player" then TargetAndRecord(unit) end
+                        CastKnownSpell(entry.name)
+                        if unit ~= "player" then TargetLastTarget() end
+                        Debug(string.format("%s (%s) on %s [%s]",
+                              entry.name, PPBlessingName(bid), uName,
+                              settings.BLESSING_GREATER and "greater" or "normal"))
+                        return true
+                    end
+                else
+                    Debug(string.format("No spellbook entry for %s (%s) on %s",
+                          PPBlessingName(bid), settings.BLESSING_GREATER and "greater" or "normal", uName))
+                end
+            end
         end
     end
     return false
@@ -1018,11 +1217,18 @@ eventFrame:SetScript("OnEvent", function()
             LightcallerDB.HL_RANKS_ENABLED = { true, true, true, true, true, true, true, true }
         end
         settings.HL_RANKS_ENABLED = LightcallerDB.HL_RANKS_ENABLED
+        -- Migrate the old static blessing selections into the Pally Power TW
+        -- assignment table (runs at most once, then the keys are cleared).
+        MigrateLegacyBlessings()
+        LCPingAssignments()    -- pull assignment tables from group paladins
         Print("Loaded. /lc for help, /lcui for settings.")
 
     elseif event == "LEARNED_SPELL_IN_TAB" then
         knownCache = {}
         spellBookIndex = nil   -- force a rescan; seal icon set follows
+        if uiFrame and uiFrame:IsShown() then
+            RefreshUI()        -- blessing list is spellbook-derived
+        end
 
     elseif event == "VARIABLES_LOADED" then
         InitBanzai()
@@ -1154,79 +1360,139 @@ local function BuildUIFrame()
         function(v) if v then SetSeal("") end end)
     table.insert(sealCbs, { cb = noneCb, name = "" })
 
-    -- Blessing choice: self row and party1 row (dual-box starting point;
-    -- expand later for pally-power integration).
+    -- Blessings come from Pally Power TW assignments (/pp). Lightcaller only
+    -- owns the Greater/normal switch; the blessing section is rebuilt on
+    -- open (RebuildBlessSection) so learned-state and assignments stay fresh.
     local blessLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     blessLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, sy - 26)
-    blessLabel:SetText("Blessing (/lcutil)")
+    blessLabel:SetText("Blessings (/lcutil, via Pally Power)")
     blessLabel:SetTextColor(1.0, 0.82, 0.0)
 
-    -- Row 1: self blessing (radio; None disables). Only blessings the
-    -- paladin has actually learned are listed -- an unlearned option could
-    -- never cast and read as "selecting does nothing".
-    local selfLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    selfLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, sy - 42)
-    selfLabel:SetText("Self:")
-    selfLabel:SetTextColor(0.85, 0.85, 0.85)
-
-    local blessNames = { "Kings", "Wisdom", "Sanctuary" }
-    local selfCbs = {}
-    local function SetSelfBless(name)
-        settings.BLESSING_SELF       = name
-        LightcallerDB.BLESSING_SELF  = name
-        for _, entry in ipairs(selfCbs) do
-            SetCheckbox(entry.cb, entry.name == name)
-        end
-    end
-    local by = sy - 58
-    local selfBlessCount = 0
-    for _, bn in ipairs(blessNames) do
-        local bName = bn   -- closure capture (Lua 5.0 for-loop var is shared)
-        if SpellKnown(BlessSpell(bName)) then
-            local cb = MakeCheckbox(f, bName, 14, by,
-                function() return settings.BLESSING_SELF == bName end,
-                function(v) if v then SetSelfBless(bName) end end)
-            table.insert(selfCbs, { cb = cb, name = bName })
-            selfBlessCount = selfBlessCount + 1
-        else
-            Debug("UI: self blessing option hidden (not learned): " .. bName)
-        end
-        by = by - 22
-    end
-    local noneSelfCb = MakeCheckbox(f, "None", 14, by,
-        function() return not settings.BLESSING_SELF or settings.BLESSING_SELF == "" end,
-        function(v) if v then SetSelfBless("") end end)
-    table.insert(selfCbs, { cb = noneSelfCb, name = "" })
-
-    -- Row 2: party1 blessing (checkbox; off = don't touch party1)
-    local party1Cb = MakeCheckbox(f, "Party1: Wisdom", 14, by - 26,
-        function() return settings.BLESSING_PARTY1 == "Wisdom" end,
+    MakeCheckbox(f, "Greater blessings", 14, sy - 42,
+        function() return settings.BLESSING_GREATER end,
         function(v)
-            local name = v and "Wisdom" or ""
-            settings.BLESSING_PARTY1      = name
-            LightcallerDB.BLESSING_PARTY1 = name
+            settings.BLESSING_GREATER      = v
+            LightcallerDB.BLESSING_GREATER = v
         end)
 
-    -- Follow
+    -- Placeholder block that RebuildBlessSection fills with the learned-
+    -- blessings list (and the follow section anchors below it).
+    f.blessBlock = CreateFrame("Frame", nil, f)
+    f.blessBlock:SetPoint("TOPLEFT", f, "TOPLEFT", 0, sy - 58)
+    f.blessBlock:SetPoint("RIGHT", f, "RIGHT", 0, 0)
+    f.blessBlockTop = sy - 58
+
+    -- Follow: anchored below the dynamic blessing list (RebuildBlessSection
+    -- keeps the anchors current; the static offsets are just the initial
+    -- layout for the empty-list case).
     local followLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    followLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, by - 52)
+    followLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, sy - 80)
     followLabel:SetText("Follow (/lcutil)")
     followLabel:SetTextColor(1.0, 0.82, 0.0)
 
-    MakeCheckbox(f, "Follow party1", 14, by - 68,
+    local followCb = MakeCheckbox(f, "Follow party1", 14, sy - 96,
         function() return settings.FOLLOW_ENABLED end,
         function(v) settings.FOLLOW_ENABLED = v; LightcallerDB.FOLLOW_ENABLED = v end)
 
-    -- Size the frame to fit: last element sits at by-68, plus margin.
-    f:SetHeight(math.abs(by - 68) + 30)
+    -- Size the frame to fit: last element sits at sy-96, plus margin.
+    f:SetHeight(math.abs(sy) + 96 + 30)
+    f.blessAnchor = followLabel
+    f.blessAnchor2 = followCb
 
     f:Hide()
     uiFrame = f
     uiFrame.sealCbs = sealCbs
-    uiFrame.selfCbs = selfCbs
-    uiFrame.selfBlessCount = selfBlessCount
-    uiFrame.party1Cb = party1Cb
     return f
+end
+
+-- Blessing status list inside the UI: one line per blessing the paladin has
+-- learned, showing which class slot Pally Power TW assigns it to (or "not
+-- assigned"). Rebuilt from scratch on every refresh -- cheap, and it keeps
+-- the list in sync with spellbook and assignment changes. The follow section
+-- is anchored below the block and the frame height follows its size.
+local function RebuildBlessSection()
+    if not uiFrame or not uiFrame.blessBlock then return end
+    local f, block = uiFrame, uiFrame.blessBlock
+    -- Hide (not destroy) the previous rows: 1.12 has no GetChildren, and
+    -- recycled fontstrings avoid per-refresh allocation.
+    block.rows = block.rows or {}
+    for _, fs in ipairs(block.rows) do fs:Hide() end
+    block.rowCount = 0
+
+    local myName = UnitName("player")
+    local pal = PP_IsActive() and PallyPower_Assignments[myName] or nil
+
+    -- blessingID -> list of class ids assigned to it (self's paladin table)
+    local assignedTo = {}
+    if type(pal) == "table" then
+        for classID = 0, 9 do
+            local bid = pal[classID]
+            if bid ~= nil and bid >= 0 then
+                assignedTo[bid] = assignedTo[bid] or {}
+                table.insert(assignedTo[bid], classID)
+            end
+        end
+    end
+
+    local row = 0
+    local anyLearned = false
+    for bid = 0, 5 do
+        local base = PPBlessingName(bid)
+        local greater = "Greater Blessing of " .. base
+        local normal  = "Blessing of " .. base
+        if SpellKnown(greater) or SpellKnown(normal) then
+            anyLearned = true
+            local line
+            if not PP_IsActive() then
+                line = base .. ":  (Pally Power TW not loaded)"
+            elseif not assignedTo[bid] then
+                line = base .. ":  not assigned"
+            else
+                local parts = {}
+                for _, classID in ipairs(assignedTo[bid]) do
+                    local cls = (type(PallyPower_ClassID) == "table" and PallyPower_ClassID[classID]) or ("Class" .. classID)
+                    table.insert(parts, cls)
+                end
+                line = base .. ":  -> " .. table.concat(parts, ", ")
+            end
+            row = row + 1
+            local fs = block.rows[row]
+            if not fs then
+                fs = block:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+                block.rows[row] = fs
+            end
+            fs:Show()
+            fs:ClearAllPoints()
+            fs:SetPoint("TOPLEFT", block, "TOPLEFT", 14, -14 * (row - 1))
+            fs:SetText(line)
+            fs:SetTextColor(0.85, 0.85, 0.85)
+            fs:SetJustifyH("LEFT")
+        end
+    end
+    if not anyLearned then
+        row = 1
+        local fs = block.rows[row]
+        if not fs then
+            fs = block:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            block.rows[row] = fs
+        end
+        fs:Show()
+        fs:ClearAllPoints()
+        fs:SetPoint("TOPLEFT", block, "TOPLEFT", 14, 0)
+        fs:SetText("No blessings learned yet")
+        fs:SetTextColor(0.85, 0.85, 0.85)
+    end
+
+    -- Resize block, then hang the follow section and frame height off it.
+    -- blessBlockTop = y-offset of the block's top inside the frame (set by
+    -- BuildUIFrame); followCb bottom sits 22px below the block's bottom.
+    block:SetHeight(14 * row)
+    local followLabel, followCb = f.blessAnchor, f.blessAnchor2
+    followLabel:ClearAllPoints()
+    followLabel:SetPoint("TOPLEFT", block, "BOTTOMLEFT", 12, -6)
+    followCb:ClearAllPoints()
+    followCb:SetPoint("TOPLEFT", block, "BOTTOMLEFT", 14, -22)
+    f:SetHeight(math.abs(f.blessBlockTop) + 14 * row + 30)
 end
 
 -- Push saved settings into the visible UI (checkbox visuals can drift when
@@ -1236,10 +1502,7 @@ local function RefreshUI()
     for _, entry in ipairs(uiFrame.sealCbs or {}) do
         SetCheckbox(entry.cb, entry.name == (settings.SEAL_ENABLED or ""))
     end
-    for _, entry in ipairs(uiFrame.selfCbs or {}) do
-        SetCheckbox(entry.cb, entry.name == (settings.BLESSING_SELF or ""))
-    end
-    SetCheckbox(uiFrame.party1Cb, settings.BLESSING_PARTY1 == "Wisdom")
+    RebuildBlessSection()
     -- heal/follow checkboxes resync from their own bookkeeping on next click;
     -- they are simple toggles and never change behind the UI's back.
 end
@@ -1254,8 +1517,8 @@ local function PrintUsage()
     Print("  /lcutil     - Buffs + seal + judgement + follow party1")
     Print("  /lcui       - Toggle settings window")
     Print("  /lcseal     - Cycle seal choice (none -> Crusader -> Righteousness -> Wisdom -> Light -> Justice)")
-    Print("  /lcbless    - Cycle self blessing (learned blessings only: none -> Kings -> Wisdom -> Sanctuary)")
-    Print("  /lcpbless   - Toggle party1 Wisdom blessing")
+    Print("  /lcgreater  - Toggle Greater <-> normal blessings (cast mode)")
+    Print("  /lcselfbless - Set self blessing in Pally Power TW assignments (cycles learned)")
     Print("  /lcdebug    - Toggle debug output")
     Print("  /lcstatus   - Show healing power and known ranks")
     Print("  /lc         - Show this help")
@@ -1274,6 +1537,8 @@ end
 SLASH_LCUI1 = "/lcui"
 SlashCmdList["LCUI"] = function()
     if not uiFrame then BuildUIFrame() end
+    ProbeKnownRanks()
+    LCPingAssignments()
     RefreshUI()
     if uiFrame:IsShown() then
         uiFrame:Hide()
@@ -1302,41 +1567,75 @@ SlashCmdList["LCSEAL"] = function()
     end
 end
 
-SLASH_LCBLESS1 = "/lcbless"
-SlashCmdList["LCBLESS"] = function()
-    -- Cycle only through blessings the paladin has learned (plus "none").
-    local order = { "" }
-    for _, b in ipairs(BLESSING_NAMES) do
-        if SpellKnown(b.spell) then table.insert(order, b.key) end
+-- blessingID list of blessings the paladin has learned (any rank/greater).
+local function LearnedBlessingIDs()
+    local learned = {}
+    for bid = 0, 5 do
+        local base = PPBlessingName(bid)
+        if SpellKnown("Greater Blessing of " .. base) or SpellKnown("Blessing of " .. base) then
+            table.insert(learned, bid)
+        end
     end
-    local cur = settings.BLESSING_SELF or ""
-    local nextIdx = 1
-    for i, name in ipairs(order) do
-        if name == cur then nextIdx = i + 1; break end
-    end
-    if nextIdx > table.getn(order) then nextIdx = 1 end
-    settings.BLESSING_SELF      = order[nextIdx]
-    LightcallerDB.BLESSING_SELF = order[nextIdx]
-    RefreshUI()
-    if order[nextIdx] == "" then
-        Print("Self blessing: none")
-    else
-        Print("Self blessing: " .. order[nextIdx])
-    end
+    return learned
 end
 
-SLASH_LCPLESS1 = "/lcpbless"
-SlashCmdList["LCPBLESS"] = function()
-    if settings.BLESSING_PARTY1 == "Wisdom" then
-        settings.BLESSING_PARTY1      = ""
-        LightcallerDB.BLESSING_PARTY1 = ""
-        Print("Party1 blessing: off")
-    else
-        settings.BLESSING_PARTY1      = "Wisdom"
-        LightcallerDB.BLESSING_PARTY1 = "Wisdom"
-        Print("Party1 blessing: Wisdom")
+-- blessingID currently assigned to a class slot in self's PP assignments
+-- (nil/-1 = none).
+local function SelfAssignmentID(classID)
+    if not PP_IsActive() then return nil end
+    local pal = PallyPower_Assignments[UnitName("player")]
+    if type(pal) ~= "table" then return nil end
+    local bid = pal[classID]
+    if bid == nil or bid == -1 then return nil end
+    return bid
+end
+
+local function SetSelfAssignment(classID, bid)
+    if not PP_IsActive() then
+        Print("Pally Power TW not loaded - assignments unavailable.")
+        return
     end
+    local myName = UnitName("player")
+    PallyPower_Assignments[myName] = PallyPower_Assignments[myName] or {}
+    PallyPower_Assignments[myName][classID] = bid
+    -- Mirror into the local cache and push to the group so other paladins
+    -- (and PPBuddy) see it immediately.
+    lcAssignments[myName] = lcAssignments[myName] or {}
+    lcAssignments[myName][classID] = bid
+    PPLC_SendSelf()
     RefreshUI()
+end
+
+SLASH_LCGREATER1 = "/lcgreater"
+SlashCmdList["LCGREATER"] = function()
+    settings.BLESSING_GREATER      = not settings.BLESSING_GREATER
+    LightcallerDB.BLESSING_GREATER = settings.BLESSING_GREATER
+    RefreshUI()
+    Print("Blessings: " .. (settings.BLESSING_GREATER and "GREATER (when learned)" or "normal"))
+end
+
+SLASH_LCSELFBLESS1 = "/lcselfbless"
+SlashCmdList["LCSELFBLESS"] = function()
+    -- Cycle the paladin class slot (4) through the blessings this paladin has
+    -- learned, plus "none" - writes straight into Pally Power TW assignments.
+    local learned = LearnedBlessingIDs()
+    local cur = SelfAssignmentID(4)
+    local nextIdx = 1
+    for i, bid in ipairs(learned) do
+        if bid == cur then nextIdx = i + 1; break end
+    end
+    local chosen
+    if nextIdx > table.getn(learned) then
+        chosen = nil          -- none
+    else
+        chosen = learned[nextIdx]
+    end
+    SetSelfAssignment(4, chosen)
+    if chosen then
+        Print("Self blessing: " .. PPBlessingName(chosen) .. " (Pally Power assignments)")
+    else
+        Print("Self blessing: none (Pally Power assignments)")
+    end
 end
 
 SLASH_LCDEBUG1 = "/lcdebug"
@@ -1395,8 +1694,24 @@ SlashCmdList["LCSTATUS"] = function()
     Print("  Seal: " .. ((settings.SEAL_ENABLED and settings.SEAL_ENABLED ~= "") and settings.SEAL_ENABLED or "none"))
     RefreshSeal()
     Print("  Active seal buff: " .. (currentSeal or "none detected"))
-    Print("  Self blessing: " .. ((settings.BLESSING_SELF and settings.BLESSING_SELF ~= "") and settings.BLESSING_SELF or "none")
-          .. "   Party1 blessing: " .. ((settings.BLESSING_PARTY1 and settings.BLESSING_PARTY1 ~= "") and settings.BLESSING_PARTY1 or "off"))
+    Print("  Blessing mode: " .. (settings.BLESSING_GREATER and "GREATER (when learned)" or "normal"))
+    if PP_IsActive() then
+        LCPingAssignments()
+        local parts = {}
+        for bid = 0, 5 do
+            local base = PPBlessingName(bid)
+            if SpellKnown("Greater Blessing of " .. base) or SpellKnown("Blessing of " .. base) then
+                local selfBid = SelfAssignmentID(4)
+                table.insert(parts, base .. (selfBid == bid and " (self)" or ""))
+            end
+        end
+        local palCount = 0
+        for _ in pairs(lcAssignments) do palCount = palCount + 1 end
+        Print("  PP assignments: active (" .. palCount .. " paladin table(s) cached)")
+        Print("  Learned blessings: " .. table.concat(parts, ", "))
+    else
+        Print("  PP assignments: UNAVAILABLE (PallyPowerTW globals missing)")
+    end
     Print("  Follow: " .. ((settings.FOLLOW_ENABLED and "ON" or "OFF") .. " -> " .. (settings.FOLLOW_TARGET_UNIT or "party1")))
 
     -- Per-member pressure
@@ -1411,14 +1726,15 @@ SlashCmdList["LCSTATUS"] = function()
               name, hpct, p, IsTankLike(uid) and "yes" or "no"))
     end)
 
-    -- Sanity check: blessing keys must resolve to real spell names, and
-    -- report which are learned (the UI only offers learned ones).
+    -- Sanity check: per-blessing learned state (greater + normal ranks).
     local blessParts = {}
-    for _, b in ipairs(BLESSING_NAMES) do
-        table.insert(blessParts, b.key .. "=" .. (SpellKnown(b.spell) and "known" or "not-learned"))
+    for bid = 0, 5 do
+        local base = PPBlessingName(bid)
+        local g = SpellKnown("Greater Blessing of " .. base) and "G" or "-"
+        local n = SpellKnown("Blessing of " .. base) and "N" or "-"
+        table.insert(blessParts, base .. "[" .. g .. n .. "]")
     end
-    Print("  Blessings: " .. table.concat(blessParts, "  "))
-    Print("  Self blessing selection: '" .. (settings.BLESSING_SELF or "") .. "'")
+    Print("  Blessings: " .. table.concat(blessParts, "  ") .. "   (G=greater N=normal learned)")
 end
 
 SLASH_LC1 = "/lc"
