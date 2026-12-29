@@ -985,10 +985,31 @@ end
 -- formats PPBuddy consumes: "SELF <ranks>@<assignments>", "ASSIGN <pal> <class> <id>",
 -- "MASSIGN <pal> <id>". REQ is answered with our own SELF line so other
 -- paladins learn our assignments when PP's own responder is not present.
+-- Broadcast our assignment table so other paladins (and PPBuddy) learn it.
+-- MUST be defined BEFORE PPLC_ParseMessage: this file hit the forward-
+-- reference nil-global trap twice before -- a helper defined below a caller
+-- binds the call site to a nil global on this client, even with a
+-- `local PPLC_SendSelf` predeclaration in scope.
+local function PPLC_SendSelf()
+    if not PP_IsActive() then return end
+    local myName = UnitName("player")
+    local pal = PallyPower_Assignments[myName]
+    if type(pal) ~= "table" then return end
+    local msg = "SELF nn nn nn nn nn nn nn nn nn @"
+    for classID = 0, 9 do
+        local bid = pal[classID]
+        msg = msg .. ((bid == nil or bid == -1) and "n" or tostring(bid))
+    end
+    SendAddonMessage("PLPWR", msg, GetNumRaidMembers() > 0 and "RAID" or "PARTY")
+end
+
 local function PPLC_ParseMessage(sender, msg)
     if not PP_IsActive() then return end
     local myName = UnitName("player")
-    if string.find(msg, "^SELF", 1, true) then
+    -- NOTE: plain-find (4th arg true) treats the pattern literally -- a
+    -- leading "^" would NEVER match. Prefix tests use anchored patterns
+    -- without the plain flag; the "@" probe below is plain on purpose.
+    if string.find(msg, "^SELF") then
         local assign = string.sub(msg, string.find(msg, "@", 1, true) + 1)
         if assign then
             lcAssignments[sender] = lcAssignments[sender] or {}
@@ -1000,16 +1021,20 @@ local function PPLC_ParseMessage(sender, msg)
             -- A remote paladin's SELF line IS that paladin's assignment table.
             PallyPower_Assignments[sender] = lcAssignments[sender]
         end
-    elseif string.find(msg, "^ASSIGN", 1, true) then
-        local _, _, pal, cls, bid = string.find(msg, "^ASSIGN (.+) (.+) (.+)$")
+    elseif string.find(msg, "^ASSIGN") then
+        -- Patterns must ANCHOR on the last token: greedy "(.+) (.+)$" over
+        -- "ASSIGN Pal 6 3" fails (3 tokens, 2 captures), and "(.+) (.+)$"
+        -- for MASSIGN swallows the class digit into the name. Same shapes
+        -- PPBuddy uses.
+        local _, _, pal, cls, bid = string.find(msg, "^ASSIGN (.+) (.+) (%d+)$")
         cls = tonumber(cls); bid = tonumber(bid)
         if pal and cls and bid then
             lcAssignments[pal] = lcAssignments[pal] or {}
             lcAssignments[pal][cls] = bid
             PallyPower_Assignments[pal] = lcAssignments[pal]
         end
-    elseif string.find(msg, "^MASSIGN", 1, true) then
-        local _, _, pal, bid = string.find(msg, "^MASSIGN (.+) (.+)$")
+    elseif string.find(msg, "^MASSIGN") then
+        local _, _, pal, bid = string.find(msg, "^MASSIGN (.+) (%d+)$")
         bid = tonumber(bid)
         if pal and bid then
             lcAssignments[pal] = lcAssignments[pal] or {}
@@ -1019,20 +1044,6 @@ local function PPLC_ParseMessage(sender, msg)
     elseif msg == "REQ" and sender ~= myName then
         PPLC_SendSelf()
     end
-end
-
-local PPLC_SendSelf
-function PPLC_SendSelf()
-    if not PP_IsActive() then return end
-    local myName = UnitName("player")
-    local pal = PallyPower_Assignments[myName]
-    if type(pal) ~= "table" then return end
-    local msg = "SELF nn nn nn nn nn nn nn nn nn @"
-    for classID = 0, 9 do
-        local bid = pal[classID]
-        msg = msg .. ((bid == nil or bid == -1) and "n" or tostring(bid))
-    end
-    SendAddonMessage("PLPWR", msg, GetNumRaidMembers() > 0 and "RAID" or "PARTY")
 end
 
 -- One-time migration of the pre-assignment static blessing selections into
@@ -1361,8 +1372,7 @@ local function BuildUIFrame()
     table.insert(sealCbs, { cb = noneCb, name = "" })
 
     -- Blessings come from Pally Power TW assignments (/pp). Lightcaller only
-    -- owns the Greater/normal switch; the blessing section is rebuilt on
-    -- open (RebuildBlessSection) so learned-state and assignments stay fresh.
+    -- owns the Greater/normal switch -- assignment details live in PP's UI.
     local blessLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     blessLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, sy - 26)
     blessLabel:SetText("Blessings (/lcutil, via Pally Power)")
@@ -1375,124 +1385,23 @@ local function BuildUIFrame()
             LightcallerDB.BLESSING_GREATER = v
         end)
 
-    -- Placeholder block that RebuildBlessSection fills with the learned-
-    -- blessings list (and the follow section anchors below it).
-    f.blessBlock = CreateFrame("Frame", nil, f)
-    f.blessBlock:SetPoint("TOPLEFT", f, "TOPLEFT", 0, sy - 58)
-    f.blessBlock:SetPoint("RIGHT", f, "RIGHT", 0, 0)
-    f.blessBlockTop = sy - 58
-
-    -- Follow: anchored below the dynamic blessing list (RebuildBlessSection
-    -- keeps the anchors current; the static offsets are just the initial
-    -- layout for the empty-list case).
+    -- Follow
     local followLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    followLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, sy - 80)
+    followLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 12, sy - 70)
     followLabel:SetText("Follow (/lcutil)")
     followLabel:SetTextColor(1.0, 0.82, 0.0)
 
-    local followCb = MakeCheckbox(f, "Follow party1", 14, sy - 96,
+    MakeCheckbox(f, "Follow party1", 14, sy - 86,
         function() return settings.FOLLOW_ENABLED end,
         function(v) settings.FOLLOW_ENABLED = v; LightcallerDB.FOLLOW_ENABLED = v end)
 
-    -- Size the frame to fit: last element sits at sy-96, plus margin.
-    f:SetHeight(math.abs(sy) + 96 + 30)
-    f.blessAnchor = followLabel
-    f.blessAnchor2 = followCb
+    -- Size the frame to fit: last element sits at sy-86, plus margin.
+    f:SetHeight(math.abs(sy) + 86 + 30)
 
     f:Hide()
     uiFrame = f
     uiFrame.sealCbs = sealCbs
     return f
-end
-
--- Blessing status list inside the UI: one line per blessing the paladin has
--- learned, showing which class slot Pally Power TW assigns it to (or "not
--- assigned"). Rebuilt from scratch on every refresh -- cheap, and it keeps
--- the list in sync with spellbook and assignment changes. The follow section
--- is anchored below the block and the frame height follows its size.
-local function RebuildBlessSection()
-    if not uiFrame or not uiFrame.blessBlock then return end
-    local f, block = uiFrame, uiFrame.blessBlock
-    -- Hide (not destroy) the previous rows: 1.12 has no GetChildren, and
-    -- recycled fontstrings avoid per-refresh allocation.
-    block.rows = block.rows or {}
-    for _, fs in ipairs(block.rows) do fs:Hide() end
-    block.rowCount = 0
-
-    local myName = UnitName("player")
-    local pal = PP_IsActive() and PallyPower_Assignments[myName] or nil
-
-    -- blessingID -> list of class ids assigned to it (self's paladin table)
-    local assignedTo = {}
-    if type(pal) == "table" then
-        for classID = 0, 9 do
-            local bid = pal[classID]
-            if bid ~= nil and bid >= 0 then
-                assignedTo[bid] = assignedTo[bid] or {}
-                table.insert(assignedTo[bid], classID)
-            end
-        end
-    end
-
-    local row = 0
-    local anyLearned = false
-    for bid = 0, 5 do
-        local base = PPBlessingName(bid)
-        local greater = "Greater Blessing of " .. base
-        local normal  = "Blessing of " .. base
-        if SpellKnown(greater) or SpellKnown(normal) then
-            anyLearned = true
-            local line
-            if not PP_IsActive() then
-                line = base .. ":  (Pally Power TW not loaded)"
-            elseif not assignedTo[bid] then
-                line = base .. ":  not assigned"
-            else
-                local parts = {}
-                for _, classID in ipairs(assignedTo[bid]) do
-                    local cls = (type(PallyPower_ClassID) == "table" and PallyPower_ClassID[classID]) or ("Class" .. classID)
-                    table.insert(parts, cls)
-                end
-                line = base .. ":  -> " .. table.concat(parts, ", ")
-            end
-            row = row + 1
-            local fs = block.rows[row]
-            if not fs then
-                fs = block:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-                block.rows[row] = fs
-            end
-            fs:Show()
-            fs:ClearAllPoints()
-            fs:SetPoint("TOPLEFT", block, "TOPLEFT", 14, -14 * (row - 1))
-            fs:SetText(line)
-            fs:SetTextColor(0.85, 0.85, 0.85)
-            fs:SetJustifyH("LEFT")
-        end
-    end
-    if not anyLearned then
-        row = 1
-        local fs = block.rows[row]
-        if not fs then
-            fs = block:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            block.rows[row] = fs
-        end
-        fs:Show()
-        fs:ClearAllPoints()
-        fs:SetPoint("TOPLEFT", block, "TOPLEFT", 14, 0)
-        fs:SetText("No blessings learned yet")
-        fs:SetTextColor(0.85, 0.85, 0.85)
-    end
-
-    -- Resize block, then hang the follow section and frame height off it.
-    -- blessBlockTop = y-offset of the block's top inside the frame (set by
-    -- BuildUIFrame); followCb bottom sits 22px below the block's bottom.
-    block:SetHeight(14 * row)
-    local followLabel, followCb = f.blessAnchor, f.blessAnchor2
-    followLabel:ClearAllPoints()
-    followLabel:SetPoint("TOPLEFT", block, "BOTTOMLEFT", 12, -6)
-    followCb:ClearAllPoints()
-    followCb:SetPoint("TOPLEFT", block, "BOTTOMLEFT", 14, -22)
-    f:SetHeight(math.abs(f.blessBlockTop) + 14 * row + 30)
 end
 
 -- Push saved settings into the visible UI (checkbox visuals can drift when
@@ -1502,9 +1411,8 @@ local function RefreshUI()
     for _, entry in ipairs(uiFrame.sealCbs or {}) do
         SetCheckbox(entry.cb, entry.name == (settings.SEAL_ENABLED or ""))
     end
-    RebuildBlessSection()
-    -- heal/follow checkboxes resync from their own bookkeeping on next click;
-    -- they are simple toggles and never change behind the UI's back.
+    -- heal/follow/greater checkboxes resync from their own bookkeeping on
+    -- next click; they are simple toggles and never change behind the UI's back.
 end
 
 -------------------------------------------------------------------------------

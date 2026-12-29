@@ -181,6 +181,6 @@ octowow re-ranks them, `BUFF_IDS` needs updating (check `/lcstatus`).
   slot) and `BLESSING_PARTY1` (-> warrior slot) values are copied into
   Pally Power TW assignments (only if those slots are empty) and the
   deprecated keys are cleared.
-- `/lcui` blessing section: "Greater blessings" checkbox plus a status list
-  (one line per learned blessing showing which classes it is assigned to);
-  `/lcstatus` reports assignment-cache state and G/N learned flags.
+- `/lcui` blessing section: just the "Greater blessings" checkbox —
+  assignment details live in Pally Power's own UI (`/pp`). `/lcstatus`
+  reports assignment-cache state and G/N learned flags.
