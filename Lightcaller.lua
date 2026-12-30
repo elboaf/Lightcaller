@@ -957,26 +957,57 @@ local function HasBuffIcon(unit, icon)
 end
 
 -- Effective blessing assignment (blessingID or nil) for a roster member.
--- Source order: the local assignment table (fed by PPBuddy's PLPWR sync or
--- the SELF/ASSIGN/MASSIGN addon messages below), then Pally Power TW's own
--- PallyPower_Assignments global.
+-- Pally Power keys assignments by PALADIN name: PallyPower_Assignments
+-- ["Fersur"][classID] is the blessing Fersur gives to that class. Looking up
+-- the MEMBER's name (e.g. a shaman party1) finds nothing -- the whole pass
+-- silently did nothing until this was fixed. Source order: the local
+-- assignment cache (fed by PPBuddy's PLPWR sync or the SELF/ASSIGN/MASSIGN
+-- addon messages below), then Pally Power TW's own global.
 local lcAssignments = {}   -- lcAssignments[pallyName][classID] = blessingID
 
 local function PP_IsActive()
     return type(PallyPower_Assignments) == "table"
 end
 
-local function LCBlessingFor(name, classID)
-    if not name or not classID then return nil end
-    local local_tbl = lcAssignments[name]
-    if local_tbl and local_tbl[classID] ~= nil and local_tbl[classID] ~= -1 then
-        return local_tbl[classID]
+-- Name of a cached paladin whose table assigns `classID`, or nil.
+-- Self first, then any other cached paladin (multi-pally groups).
+local function FindAssigningPally(classID)
+    local myName = UnitName("player")
+    if myName then
+        local t = lcAssignments[myName]
+        if t and t[classID] ~= nil and t[classID] ~= -1 then return myName end
+        if PP_IsActive() then
+            local pal = PallyPower_Assignments[myName]
+            if type(pal) == "table" and pal[classID] ~= nil and pal[classID] ~= -1 then
+                return myName
+            end
+        end
+    end
+    for pallyName, t in pairs(lcAssignments) do
+        if t[classID] ~= nil and t[classID] ~= -1 then return pallyName end
     end
     if PP_IsActive() then
-        local pal = PallyPower_Assignments[name]
-        if type(pal) == "table" and pal[classID] ~= nil and pal[classID] ~= -1 then
-            return pal[classID]
+        for pallyName, pal in pairs(PallyPower_Assignments) do
+            if type(pal) == "table" and pal[classID] ~= nil and pal[classID] ~= -1 then
+                return pallyName
+            end
         end
+    end
+    return nil
+end
+
+-- Blessing assignment (blessingID or nil) for a roster member of `classID`,
+-- resolved through the paladin(s) who actually hold assignments for it.
+local function LCBlessingFor(classID)
+    local pally = FindAssigningPally(classID)
+    if not pally then return nil end
+    local t = lcAssignments[pally]
+    if t and t[classID] ~= nil and t[classID] ~= -1 then
+        return t[classID]
+    end
+    local pal = PallyPower_Assignments[pally]
+    if type(pal) == "table" and pal[classID] ~= nil and pal[classID] ~= -1 then
+        return pal[classID]
     end
     return nil
 end
@@ -1106,21 +1137,20 @@ local function DoBuffs()
         return false
     end
 
-    -- Pull assignment tables from the roster's paladins when nothing is
-    -- cached for them yet (their SELF lines answer our REQ).
+    -- Pull assignment tables from other paladins when the roster has class
+    -- slots nobody has assigned yet (their SELF lines answer our REQ).
     local missing = false
-    IterateMembers(function(unit)
-        if not UnitExists(unit) or unit == "player" then return end
-        local n = UnitName(unit)
-        if n and LCClassID(unit) ~= nil and not lcAssignments[n] then
+    local units = IterateMembersOrdered()
+    for _, unit in ipairs(units) do
+        local cid = LCClassID(unit)
+        if cid ~= nil and FindAssigningPally(cid) == nil then
             missing = true
         end
-    end)
+    end
     if missing then LCPingAssignments() end
 
     local myClass = LCClassID("player")
 
-    local units = IterateMembersOrdered()
     for _, unit in ipairs(units) do
         -- Skip check: the player is always valid; others must exist, be
         -- alive, connected, visible and in range.
@@ -1137,7 +1167,7 @@ local function DoBuffs()
         local classID = (unit == "player") and myClass or LCClassID(unit)
 
         if not skip and uName and classID then
-            local bid = LCBlessingFor(uName, classID)
+            local bid = LCBlessingFor(classID)
             if bid then
                 local entry = BlessingSlotForID(bid)
                 if entry then
